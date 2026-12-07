@@ -69,5 +69,7 @@ extern TimersState timers_state;
 int64_t cpu_get_clock_locked(void);
 
 bool icount_sleep_enabled(void);
+void icount_set_idle_timers_running(bool running);
+void icount_set_sleep_idle_handler(unsigned (*fn)(bool (*pending_work)(void)));
 
 #endif /* TIMERS_STATE_H */

@@ -298,6 +298,170 @@ bool icount_sleep_enabled(void)
     return icount_sleep;
 }
 
+static void icount_advance_virtual_locked(int64_t delta)
+{
+    if (delta <= 0) {
+        return;
+    }
+    seqlock_write_lock(&timers_state.vm_clock_seqlock,
+                       &timers_state.vm_clock_lock);
+    int64_t cur_locked = icount_get_locked();
+    int64_t target = cur_locked + delta;
+    if (icount_align_option) {
+        int64_t host_now = cpu_get_clock_locked();
+        int64_t cur_vis = MIN(cur_locked, host_now);
+        target = MIN(cur_vis + delta, host_now);
+    }
+    if (target > cur_locked) {
+        qatomic_set_i64(&timers_state.qemu_icount_bias,
+                        timers_state.qemu_icount_bias + (target - cur_locked));
+    }
+    seqlock_write_unlock(&timers_state.vm_clock_seqlock,
+                         &timers_state.vm_clock_lock);
+}
+
+/*
+ * Bounded idle virtual-timer dispatch for sleep=on precise icount.
+ * Dispatches due QEMU_CLOCK_VIRTUAL deadlines directly on the main loop
+ * without waking halted vCPUs, while strictly bounding virtual advance by
+ * elapsed host time (and active host clock when align=on).
+ */
+static unsigned icount_process_sleep_idle_timers(bool (*pending_work)(void))
+{
+    const unsigned max_events = 256;
+    const int64_t max_host_ns = SCALE_MS;
+    unsigned processed = 0;
+    int64_t warp_start, host_now, cur_locked;
+    int64_t remaining, base_anchor, advanced = 0;
+    int64_t deadline, start;
+    bool other_list_due = false;
+
+    if (icount_enabled() != ICOUNT_PRECISE || !icount_sleep ||
+        replay_mode != REPLAY_MODE_NONE || qtest_enabled() ||
+        !runstate_is_running() || !all_cpu_threads_idle() || pending_work()) {
+        return 0;
+    }
+
+    seqlock_write_lock(&timers_state.vm_clock_seqlock,
+                       &timers_state.vm_clock_lock);
+    warp_start = timers_state.vm_clock_warp_start;
+    host_now = cpu_get_clock_locked();
+    cur_locked = icount_get_locked();
+    seqlock_write_unlock(&timers_state.vm_clock_seqlock,
+                         &timers_state.vm_clock_lock);
+
+    remaining = warp_start == -1 ? 0 : MAX(host_now - warp_start, 0);
+    if (icount_align_option) {
+        int64_t cur_vis = MIN(cur_locked, host_now);
+        remaining = MIN(remaining, MAX(host_now - cur_vis, 0));
+    }
+    base_anchor = host_now - remaining;
+
+    deadline = qemu_clock_deadline_ns_all(QEMU_CLOCK_VIRTUAL,
+                                          ~QEMU_TIMER_ATTR_EXTERNAL);
+    if (deadline < 0 || deadline > remaining) {
+        return 0;
+    }
+
+    timer_del(timers_state.icount_warp_timer);
+    if (warp_start != -1) {
+        seqlock_write_lock(&timers_state.vm_clock_seqlock,
+                           &timers_state.vm_clock_lock);
+        timers_state.vm_clock_warp_start = -1;
+        seqlock_write_unlock(&timers_state.vm_clock_seqlock,
+                             &timers_state.vm_clock_lock);
+    }
+
+    start = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+    icount_set_idle_timers_running(true);
+    while (processed < max_events && runstate_is_running() &&
+           all_cpu_threads_idle() && !pending_work()) {
+        deadline = qemu_clock_deadline_ns_all(QEMU_CLOCK_VIRTUAL,
+                                              ~QEMU_TIMER_ATTR_EXTERNAL);
+        if (deadline < 0) {
+            if (remaining > 0) {
+                icount_advance_virtual_locked(remaining);
+                advanced += remaining;
+                remaining = 0;
+            }
+            break;
+        }
+        if (deadline > remaining) {
+            /* Refresh elapsed host budget before yielding to main_loop_wait,
+             * avoiding single-frame poll thrashing when callbacks run near
+             * real-time pace. */
+            seqlock_write_lock(&timers_state.vm_clock_seqlock,
+                               &timers_state.vm_clock_lock);
+            host_now = cpu_get_clock_locked();
+            cur_locked = icount_get_locked();
+            seqlock_write_unlock(&timers_state.vm_clock_seqlock,
+                                 &timers_state.vm_clock_lock);
+            int64_t refreshed = MAX(host_now - (base_anchor + advanced), 0);
+            if (icount_align_option) {
+                int64_t cur_vis = MIN(cur_locked, host_now);
+                refreshed = MIN(refreshed, MAX(host_now - cur_vis, 0));
+            }
+            if (refreshed > remaining) {
+                remaining = refreshed;
+            }
+            if (deadline > remaining) {
+                if (remaining > 0) {
+                    icount_advance_virtual_locked(remaining);
+                    advanced += remaining;
+                    remaining = 0;
+                }
+                break;
+            }
+        }
+        if (deadline > 0) {
+            icount_advance_virtual_locked(deadline);
+            advanced += deadline;
+            remaining -= deadline;
+        }
+        qemu_clock_run_all_timers();
+        if (!qemu_clock_run_timers(QEMU_CLOCK_VIRTUAL)) {
+            other_list_due = true;
+            break;
+        }
+        processed++;
+        if (qemu_clock_get_ns(QEMU_CLOCK_REALTIME) - start >= max_host_ns) {
+            break;
+        }
+    }
+    icount_set_idle_timers_running(false);
+
+    if (other_list_due) {
+        qemu_clock_notify_other_expired(QEMU_CLOCK_VIRTUAL);
+        return processed ? processed : 1;
+    }
+
+    if (runstate_is_running() && all_cpu_threads_idle()) {
+        int64_t next_deadline = qemu_clock_deadline_ns_all(QEMU_CLOCK_VIRTUAL,
+                                                           ~QEMU_TIMER_ATTR_EXTERNAL);
+        if (next_deadline == 0) {
+            if (remaining > 0) {
+                seqlock_write_lock(&timers_state.vm_clock_seqlock,
+                                   &timers_state.vm_clock_lock);
+                timers_state.vm_clock_warp_start = base_anchor + advanced;
+                seqlock_write_unlock(&timers_state.vm_clock_seqlock,
+                                     &timers_state.vm_clock_lock);
+            }
+            qemu_notify_event();
+        } else if (next_deadline > 0) {
+            int64_t anchor = base_anchor + advanced;
+            seqlock_write_lock(&timers_state.vm_clock_seqlock,
+                               &timers_state.vm_clock_lock);
+            timers_state.vm_clock_warp_start = anchor;
+            seqlock_write_unlock(&timers_state.vm_clock_seqlock,
+                                 &timers_state.vm_clock_lock);
+            timer_mod_anticipate(timers_state.icount_warp_timer,
+                                 anchor + next_deadline);
+        }
+    }
+
+    return processed ? processed : 1;
+}
+
 void icount_start_warp_timer(void)
 {
     int64_t clock;
@@ -469,6 +633,9 @@ bool icount_configure(QemuOpts *opts, Error **errp)
     if (time_shift >= 0) {
         timers_state.icount_time_shift = time_shift;
         icount_enable_precise();
+        if (icount_sleep) {
+            icount_set_sleep_idle_handler(icount_process_sleep_idle_timers);
+        }
         return true;
     }
 

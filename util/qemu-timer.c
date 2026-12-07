@@ -147,6 +147,22 @@ void qemu_clock_notify(QEMUClockType type)
     }
 }
 
+void qemu_clock_notify_other_expired(QEMUClockType type)
+{
+    QEMUTimerList *timer_list;
+    QEMUClock *clock = qemu_clock_ptr(type);
+
+    if (!clock->enabled) {
+        return;
+    }
+    QLIST_FOREACH(timer_list, &clock->timerlists, list) {
+        if (timer_list != main_loop_tlg.tl[type] &&
+            timerlist_expired(timer_list)) {
+            timerlist_notify(timer_list);
+        }
+    }
+}
+
 /* Disabling the clock will wait for related timerlists to stop
  * executing qemu_run_timers.  Thus, this functions should not
  * be used from the callback of a timer that is based on @clock.

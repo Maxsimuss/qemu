@@ -200,6 +200,15 @@ int64_t qemu_clock_deadline_ns_all(QEMUClockType type, int attr_mask);
 void qemu_clock_notify(QEMUClockType type);
 
 /**
+ * qemu_clock_notify_other_expired:
+ * @type: the clock type
+ *
+ * Notify any non-main timer lists attached to @type that currently have an
+ * expired timer.
+ */
+void qemu_clock_notify_other_expired(QEMUClockType type);
+
+/**
  * qemu_clock_enable:
  * @type: the clock type
  * @enabled: true to enable, false to disable

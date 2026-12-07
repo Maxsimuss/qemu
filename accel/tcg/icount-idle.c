@@ -15,10 +15,21 @@
 
 /* Other threads must still send their normal timer notifications. */
 static __thread bool idle_dispatch;
+static unsigned (*sleep_idle_handler)(bool (*pending_work)(void));
 
 bool icount_idle_timers_running(void)
 {
     return idle_dispatch;
+}
+
+void icount_set_idle_timers_running(bool running)
+{
+    idle_dispatch = running;
+}
+
+void icount_set_sleep_idle_handler(unsigned (*fn)(bool (*pending_work)(void)))
+{
+    sleep_idle_handler = fn;
 }
 
 unsigned icount_process_idle_timers(bool (*pending_work)(void))
@@ -32,9 +43,12 @@ unsigned icount_process_idle_timers(bool (*pending_work)(void))
      * qtest advances its clock explicitly. Only the main-loop calls this,
      * after the previous timer callbacks have all returned and with BQL held.
      */
-    if (icount_enabled() != ICOUNT_PRECISE || icount_sleep_enabled() ||
+    if (icount_enabled() != ICOUNT_PRECISE ||
         replay_mode != REPLAY_MODE_NONE || qtest_enabled()) {
         return 0;
+    }
+    if (icount_sleep_enabled()) {
+        return sleep_idle_handler ? sleep_idle_handler(pending_work) : 0;
     }
 
     start = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);

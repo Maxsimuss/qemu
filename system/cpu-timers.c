@@ -253,11 +253,14 @@ void qemu_timer_notify_cb(void *opaque, QEMUClockType type)
 
     if (qemu_in_vcpu_thread()) {
         /*
-         * A CPU is currently running; kick it back out to the
-         * tcg_cpu_exec() loop so it will recalculate its
-         * icount deadline immediately.
+         * If a CPU is currently inside tcg_cpu_exec(), kick it back out so
+         * it will recalculate its icount deadline immediately.  When we are
+         * already outside tcg_cpu_exec() (e.g. inside icount_handle_deadline),
+         * the loop is about to recompute the budget anyway.
          */
-        qemu_cpu_kick(current_cpu);
+        if (current_cpu && current_cpu->running) {
+            qemu_cpu_kick(current_cpu);
+        }
     } else if (first_cpu) {
         /*
          * qemu_cpu_kick is not enough to kick a halted CPU out of

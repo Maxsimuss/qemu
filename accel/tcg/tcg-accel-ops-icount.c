@@ -68,8 +68,8 @@ static int64_t icount_get_limit(void)
 
 static void icount_notify_aio_contexts(void)
 {
-    /* Wake up other AioContexts.  */
-    qemu_clock_notify(QEMU_CLOCK_VIRTUAL);
+    /* Wake up other AioContexts that have due virtual timers.  */
+    qemu_clock_notify_other_expired(QEMU_CLOCK_VIRTUAL);
     qemu_clock_run_timers(QEMU_CLOCK_VIRTUAL);
 }
 
