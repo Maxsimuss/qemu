@@ -665,6 +665,224 @@ static void dma_start_keeps_clocks(void)
     dut_end(&d);
 }
 
+static void matrix_loopback_passthrough(void)
+{
+    Dut d = dut_start(NULL);
+    QTestState *q = d.q;
+    const unsigned pad_din = 33;
+
+    /* 32-bit I2S, auto clocks, start in HIZ while I2S0 runs silence. */
+    set_book_page(q, 0x00, 0x00);
+    tas_set(q, 0x33, 0x03);
+    tas_set(q, 0x02, 0x02);
+    qtest_writel(q, 0x3ff000c0, (1 << 4) | (1 << 21));
+    qtest_writel(q, MUX + 0x24, (2 << 12) | (1 << 9));
+    qtest_writel(q, MUX + 0x28, (2 << 12) | (1 << 9));
+    qtest_writel(q, MUX + 0x1c, (2 << 12) | (1 << 9));
+    qtest_writel(q, MUX + 0x20, (2 << 12) | (1 << 9));
+    qtest_writel(q, GPIO + 0x530 + PAD_BCLK * 4, 23);
+    qtest_writel(q, GPIO + 0x530 + PAD_WS * 4, 25);
+    qtest_writel(q, GPIO + 0x530 + PAD_DATA * 4, 163);
+    qtest_writel(q, GPIO + 0x130 + 226 * 4, pad_din | (1 << 7));
+    qtest_writel(q, I2S0 + 0xac, (1 << 20) | 6 | (2 << 14) | (1 << 8));
+    qtest_writel(q, I2S0 + 0xb0, 8 | (8 << 6) | (32 << 12) | (32 << 18));
+    qtest_writel(q, I2S0 + 0x20, (2 << 13) | (1 << 19) | (1 << 20) | (1 << 12));
+    qtest_writel(q, I2S0 + 0x08, (1 << 4) | (1 << 10));
+    qtest_clock_step(q, 500000);
+
+    /* Switch PAD_DATA from I2S0 TX to SIG_IN_FUNC226 (driven by pad_din=1)
+     * and enter PLAY. TAS5828M must receive BCLK/WS edges and the loopback bit. */
+    ext(q, pad_din, 1);
+    qtest_writel(q, GPIO + 0x530 + PAD_DATA * 4, 226);
+    tas_set(q, 0x78, 0x80);
+    tas_set(q, 0x03, 0x03);
+    qtest_clock_step(q, 500000);
+    g_assert_cmphex(tas_get(q, 0x71), ==, 0);
+    tas_hiz(q);
+
+    Wav w = wav_load(d.wav);
+    g_assert_cmpuint(w.depth, ==, 32);
+    g_assert_cmpuint(w.data_bytes, >=, 8 * 8);
+    unsigned frames = w.data_bytes / 8;
+    g_assert_cmphex((uint32_t)wav_sample(&w, frames - 1, 0), ==, UINT32_MAX);
+    g_assert_cmphex((uint32_t)wav_sample(&w, frames - 1, 1), ==, UINT32_MAX);
+    wav_free(&w);
+    dut_end(&d);
+}
+
+static void matrix_loopback_midframe_and_rx_slave(void)
+{
+    Dut d = dut_start(NULL);
+    QTestState *q = d.q;
+    const unsigned pad_din = 33;
+    const uint32_t rx_desc = 0x3ffb0000;
+    const uint32_t rx_buf = 0x3ffb0100;
+    const unsigned rx_frames = 32;
+    const uint32_t rx_bytes = rx_frames * 8;
+
+    set_book_page(q, 0x00, 0x00);
+    tas_set(q, 0x33, 0x03);
+    tas_set(q, 0x02, 0x02);
+    qtest_writel(q, 0x3ff000c0, (1 << 4) | (1 << 21));
+    qtest_writel(q, MUX + 0x24, (2 << 12) | (1 << 9));
+    qtest_writel(q, MUX + 0x28, (2 << 12) | (1 << 9));
+    qtest_writel(q, MUX + 0x1c, (2 << 12) | (1 << 9));
+    qtest_writel(q, MUX + 0x20, (2 << 12) | (1 << 9));
+    qtest_writel(q, GPIO + 0x530 + PAD_BCLK * 4, 23);
+    qtest_writel(q, GPIO + 0x530 + PAD_WS * 4, 25);
+    qtest_writel(q, GPIO + 0x530 + PAD_DATA * 4, 226);
+    qtest_writel(q, GPIO + 0x130 + 226 * 4, pad_din | (1 << 7));
+    /* Route I2S0I_DATA_IN15 (signal 155) from pad_din. */
+    qtest_writel(q, GPIO + 0x130 + 155 * 4, pad_din | (1 << 7));
+    ext(q, pad_din, 1);
+
+    /* Configure RX DMA descriptor ring (self-looping not needed; one buffer). */
+    for (unsigned i = 0; i < rx_frames * 2; i++) {
+        qtest_writel(q, rx_buf + i * 4, 0xdeadbeef);
+    }
+    qtest_writel(q, rx_desc, (1u << 31) | rx_bytes);
+    qtest_writel(q, rx_desc + 4, rx_buf);
+    qtest_writel(q, rx_desc + 8, 0);
+
+    qtest_writel(q, I2S0 + 0xac, (1 << 20) | 6 | (2 << 14) | (1 << 8));
+    qtest_writel(q, I2S0 + 0xb0, 8 | (8 << 6) | (32 << 12) | (32 << 18));
+    /* 32-bit stereo TX & RX FIFO mode (2 << 13, 2 << 16), DMA enabled (1 << 12). */
+    qtest_writel(q, I2S0 + 0x20, (2 << 13) | (2 << 16) | (1 << 19) |
+                                 (1 << 20) | (1 << 12));
+    qtest_writel(q, I2S0 + 0x28, rx_frames * 2);
+    qtest_writel(q, I2S0 + 0x60, (1 << 12) | (1 << 8) | (1 << 6));
+    qtest_writel(q, I2S0 + 0x34, (rx_desc & 0xfffff) | (1 << 29));
+    /* TX master + RX slave sharing clocks internally (CONF.SIG_LOOPBACK = BIT(18)),
+     * standard I2S 1-BCLK shift on both TX (BIT(10)) and RX (BIT(11)). */
+    qtest_writel(q, I2S0 + 0x08, (1 << 4) | (1 << 5) | (1 << 7) |
+                                 (1 << 10) | (1 << 11) | (1 << 18));
+    qtest_clock_step(q, 250000);
+    tas_set(q, 0x78, 0x80);
+    tas_set(q, 0x03, 0x03);
+    /* Run ~10 frames high, then toggle pad_din low mid-frame (~half a 20.8us frame). */
+    qtest_clock_step(q, 200000);
+    qtest_clock_step(q, 10416);
+    ext(q, pad_din, 0);
+    qtest_clock_step(q, 350000);
+
+    g_assert_cmphex(tas_get(q, 0x71), ==, 0);
+    tas_hiz(q);
+
+    /* Verify WAV recorded high frames, a mid-frame transition, and low frames. */
+    Wav w = wav_load(d.wav);
+    g_assert_cmpuint(w.depth, ==, 32);
+    unsigned frames = w.data_bytes / 8;
+    g_assert_cmpuint(frames, >=, 16);
+    bool saw_high = false, saw_partial = false, saw_low = false;
+    for (unsigned i = 0; i < frames; i++) {
+        uint32_t l = (uint32_t)wav_sample(&w, i, 0);
+        uint32_t r = (uint32_t)wav_sample(&w, i, 1);
+        if (l == UINT32_MAX && r == UINT32_MAX) {
+            saw_high = true;
+        } else if (l == 0 && r == 0) {
+            saw_low = true;
+        } else if (saw_high && !saw_low) {
+            /* Mid-frame high->low transition: contiguous MSB ones then zeros. */
+            uint64_t combined = ((uint64_t)l << 32) | r;
+            uint64_t inv = ~combined;
+            saw_partial = true;
+            g_assert_cmphex(inv & (inv + 1), ==, 0);
+        }
+    }
+    g_assert_true(saw_high);
+    g_assert_true(saw_partial);
+    g_assert_true(saw_low);
+    wav_free(&w);
+
+    /* Verify RX slave DMA captured high words before the toggle and zero words after. */
+    bool rx_high = false, rx_low = false;
+    for (unsigned i = 0; i < rx_frames * 2; i++) {
+        uint32_t v = qtest_readl(q, rx_buf + i * 4);
+        if (v == UINT32_MAX) {
+            rx_high = true;
+        } else if (v == 0 && rx_high) {
+            rx_low = true;
+        }
+    }
+    g_assert_true(rx_high);
+    g_assert_true(rx_low);
+    dut_end(&d);
+}
+
+static void i2s_analytic_tx_dma_exact(void)
+{
+    Dut d = dut_start(NULL);
+    QTestState *q = d.q;
+    const uint32_t tx_desc = 0x3ffb0000;
+    const uint32_t tx_buf = 0x3ffb0100;
+    const uint32_t pattern[][2] = {
+        { 0x12345678, 0xA55A0FF0 },
+        { 0x80000001, 0x7FFFFFFE },
+        { 0x01020304, 0xF0E0D0C0 },
+        { 0x55AA33CC, 0x0F1E2D3C },
+        { 0x11223344, 0x99AABBCC },
+        { 0x40000000, 0xC0000000 },
+        { 0x13579BDF, 0x2468ACE0 },
+        { 0x00010002, 0xFFFEFFFD },
+    };
+    const unsigned n = G_N_ELEMENTS(pattern);
+
+    set_book_page(q, 0x00, 0x00);
+    tas_set(q, 0x33, 0x03);
+    tas_set(q, 0x02, 0x02);
+    qtest_writel(q, 0x3ff000c0, (1 << 4) | (1 << 21));
+    qtest_writel(q, MUX + 0x24, (2 << 12) | (1 << 9));
+    qtest_writel(q, MUX + 0x28, (2 << 12) | (1 << 9));
+    qtest_writel(q, MUX + 0x1c, (2 << 12) | (1 << 9));
+    qtest_writel(q, GPIO + 0x530 + PAD_BCLK * 4, 23);
+    qtest_writel(q, GPIO + 0x530 + PAD_WS * 4, 25);
+    qtest_writel(q, GPIO + 0x530 + PAD_DATA * 4, 163);
+    qtest_writel(q, I2S0 + 0xac, (1 << 20) | 6 | (2 << 14) | (1 << 8));
+    qtest_writel(q, I2S0 + 0xb0, 8 | (8 << 6) | (32 << 12) | (32 << 18));
+    qtest_writel(q, I2S0 + 0x20, (2 << 13) | (1 << 19) | (1 << 20) | (1 << 12));
+    qtest_writel(q, I2S0 + 0x60, (1 << 12) | (1 << 8) | (1 << 6));
+    qtest_writel(q, I2S0 + 0x08, (1 << 4) | (1 << 10));
+    /* Let clocks stabilize in analytic mode before entering PLAY. */
+    qtest_clock_step(q, 300000);
+    tas_set(q, 0x78, 0x80);
+    tas_set(q, 0x03, 0x03);
+    qtest_clock_step(q, 100000);
+
+    for (unsigned i = 0; i < n; i++) {
+        qtest_writel(q, tx_buf + i * 8, pattern[i][0]);
+        qtest_writel(q, tx_buf + i * 8 + 4, pattern[i][1]);
+    }
+    qtest_writel(q, tx_desc, (1u << 31) | (1u << 30) | ((n * 8) << 12) | (n * 8));
+    qtest_writel(q, tx_desc + 4, tx_buf);
+    qtest_writel(q, tx_desc + 8, 0);
+    qtest_writel(q, I2S0 + 0x30, (tx_desc & 0xfffff) | (1 << 29));
+    qtest_clock_step(q, 400000);
+
+    g_assert_cmphex(tas_get(q, 0x71), ==, 0);
+    tas_hiz(q);
+
+    Wav w = wav_load(d.wav);
+    g_assert_cmpuint(w.depth, ==, 32);
+    unsigned frames = w.data_bytes / 8;
+    int start = -1;
+    for (unsigned i = 0; i + n <= frames; i++) {
+        if ((uint32_t)wav_sample(&w, i, 0) == pattern[0][0] &&
+            (uint32_t)wav_sample(&w, i, 1) == pattern[0][1]) {
+            start = i;
+            break;
+        }
+    }
+    g_assert_cmpint(start, >=, 0);
+    for (unsigned i = 0; i < n; i++) {
+        g_assert_cmphex((uint32_t)wav_sample(&w, start + i, 0), ==,
+                        pattern[i][0]);
+        g_assert_cmphex((uint32_t)wav_sample(&w, start + i, 1), ==,
+                        pattern[i][1]);
+    }
+    wav_free(&w);
+    dut_end(&d);
+}
+
 static void bq_gain_exact(void)
 {
     Dut d = dut_start(NULL);
@@ -870,6 +1088,12 @@ int main(int argc, char **argv)
     qtest_add_func("/esp32/tas5828m/two-instances", two_instances);
     qtest_add_func("/esp32/tas5828m/passthrough-exact", passthrough_exact);
     qtest_add_func("/esp32/tas5828m/dma-start-keeps-clocks", dma_start_keeps_clocks);
+    qtest_add_func("/esp32/tas5828m/matrix-loopback-passthrough",
+                   matrix_loopback_passthrough);
+    qtest_add_func("/esp32/tas5828m/matrix-loopback-midframe-and-rx-slave",
+                   matrix_loopback_midframe_and_rx_slave);
+    qtest_add_func("/esp32/tas5828m/i2s-analytic-tx-dma-exact",
+                   i2s_analytic_tx_dma_exact);
     qtest_add_func("/esp32/tas5828m/bq-gain-exact", bq_gain_exact);
     qtest_add_func("/esp32/tas5828m/bq-first-order-terms-apply-once",
                    bq_first_order_terms_apply_once);

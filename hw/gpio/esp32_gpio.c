@@ -344,6 +344,11 @@ static void update_irq(Esp32GpioState *s)
     qemu_set_irq(s->app_nmi, !!app_nmi);
 }
 
+static bool is_loopback_signal(unsigned signal)
+{
+    return signal >= 224 && signal <= 228;
+}
+
 static unsigned sample_input(Esp32GpioState *s, unsigned pad)
 {
     return valid_pad(pad) && (mux_value(s, pad) & IOMUX_IE) &&
@@ -447,6 +452,11 @@ static void gpio_resolve_pads(Esp32GpioState *s, uint64_t pads, bool all_inputs)
                        signal <= ESP32_GPIO_CLKOUT3) {
                 level = s->clkout_level[signal - ESP32_GPIO_CLKOUT1];
                 oe = true;
+            } else if (signal >= 0 && is_loopback_signal(signal)) {
+                level = matrix_input(s, signal);
+                if (function != 2 || !(cfg & BIT(10))) {
+                    oe = true;
+                }
             } else if (signal >= 0 && signal < ESP32_GPIO_OUTPUTS) {
                 known = s->peripheral_known[signal];
                 level = s->peripheral_value[signal];
@@ -539,10 +549,16 @@ static void gpio_resolve_pads(Esp32GpioState *s, uint64_t pads, bool all_inputs)
             while (signals) {
                 unsigned signal = word * 64 + ctz64(signals);
                 unsigned sample = matrix_input(s, signal);
+                bool source_changed = (inputs[word] >> (signal % 64)) & 1;
                 signals &= signals - 1;
                 if (s->signal_sample[signal] != sample) {
                     s->signal_sample[signal] = sample;
                     qemu_set_irq(s->signal_in[signal], sample);
+                    if (is_loopback_signal(signal)) {
+                        s->pending_pads |= s->output_pads[signal];
+                    }
+                } else if (source_changed && is_loopback_signal(signal)) {
+                    s->pending_pads |= s->output_pads[signal];
                 }
             }
         }
@@ -927,6 +943,97 @@ bool esp32_gpio_output_needs_edges(Esp32GpioState *s, unsigned signal)
                                                        ESP32_GPIO_SIGNALS);
 }
 
+static bool gpio_output_inverted(Esp32GpioState *s, unsigned pad)
+{
+    return mux_function(s, pad) == 2 &&
+           (R(s, GPIO_OUTPUT_SEL + pad * 4) & BIT(9));
+}
+
+/*
+ * True when pad has a definite binary resolved level and cannot change
+ * between routing_will_change() notifications (i.e., it is driven only by
+ * GPIO_OUT/pulls/external drives or a cycle-free loopback chain from such a
+ * source, never by an active non-GPIO peripheral output).
+ */
+static bool gpio_pad_is_static_binary(Esp32GpioState *s, unsigned pad)
+{
+    uint64_t visited = 0;
+
+    if (!valid_pad(pad) ||
+        (s->resolved[pad] != ESP32_PAD_LOW &&
+         s->resolved[pad] != ESP32_PAD_HIGH)) {
+        return false;
+    }
+
+    while (true) {
+        if (!valid_pad(pad) || (visited & (UINT64_C(1) << pad))) {
+            return false;
+        }
+        visited |= UINT64_C(1) << pad;
+
+        int sig;
+        if (!(PAD_OUTPUT & (UINT64_C(1) << pad))) {
+            return true;
+        }
+        sig = selected_output(s, pad);
+        if (sig == 256) {
+            return true;
+        }
+        if (sig >= 0 && is_loopback_signal(sig)) {
+            uint32_t cfg = R(s, GPIO_INPUT_SEL + sig * 4);
+            unsigned src;
+            if (!(cfg & BIT(7))) {
+                return true;
+            }
+            src = cfg & 63;
+            if (src == 0x38 || !valid_pad(src) ||
+                !(mux_value(s, src) & IOMUX_IE)) {
+                return true;
+            }
+            pad = src;
+            continue;
+        }
+        return false;
+    }
+}
+
+bool esp32_gpio_serial_observers_need_edges(Esp32GpioState *s,
+                                            unsigned bclk_signal,
+                                            unsigned ws_signal,
+                                            unsigned data_signal)
+{
+    if (!s || !s->serial_frame_observers ||
+        bclk_signal >= ESP32_GPIO_OUTPUTS ||
+        ws_signal >= ESP32_GPIO_OUTPUTS ||
+        data_signal >= ESP32_GPIO_OUTPUTS) {
+        return false;
+    }
+    cache_routes(s);
+    for (unsigned i = 0; i < s->serial_frame_observers->len; i++) {
+        Esp32SerialFrameObserver *observer =
+            g_ptr_array_index(s->serial_frame_observers, i);
+        unsigned bp = observer->bclk_pad, wp = observer->ws_pad;
+        unsigned dp = observer->data_pad;
+        bool uses_bclk = (s->output_pads[bclk_signal] & (UINT64_C(1) << bp)) != 0;
+        bool uses_ws = (s->output_pads[ws_signal] & (UINT64_C(1) << wp)) != 0;
+        bool uses_data = (s->output_pads[data_signal] & (UINT64_C(1) << dp)) != 0;
+        if (!uses_bclk && !uses_ws && !uses_data) {
+            continue;
+        }
+        bool static_data = !uses_data && !gpio_output_inverted(s, bp) &&
+                           gpio_pad_is_static_binary(s, dp);
+        if (!uses_bclk || !uses_ws || (!uses_data && !static_data) ||
+            s->drive[bp] >= ESP32_PAD_Z || s->drive[wp] >= ESP32_PAD_Z ||
+            s->external_resolved[bp] != ESP32_PAD_Z ||
+            s->external_resolved[wp] != ESP32_PAD_Z ||
+            (uses_data && (s->drive[dp] >= ESP32_PAD_Z ||
+                           s->external_resolved[dp] != ESP32_PAD_Z))) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool esp32_gpio_output_feeds_input(Esp32GpioState *s, unsigned output_signal,
                                    unsigned input_signal)
 {
@@ -966,33 +1073,42 @@ bool esp32_gpio_output_feeds_input(Esp32GpioState *s, unsigned output_signal,
 
 bool esp32_gpio_input_needs_edges(Esp32GpioState *s, unsigned signal)
 {
+    uint32_t cfg;
+    unsigned pad;
+    int output;
+
     if (!s || signal >= ESP32_GPIO_SIGNALS) {
         return true;
     }
     if (s->trace) {
         return true;
     }
-    gpio_materialize_analytic_clocks(s);
-    cache_routes(s);
-    for (unsigned pad = 0; pad < ESP32_GPIO_PADS; pad++) {
-        if (!(s->input_signals[pad][signal / 64] &
-              (UINT64_C(1) << (signal % 64)))) {
-            continue;
-        }
-        int output = selected_output(s, pad);
-        if (output >= 0 && output < ESP32_GPIO_OUTPUTS &&
-            s->analytic_clock[output] &&
-            ((R(s, GPIO_OUTPUT_SEL + pad * 4) & (BIT(10) | BIT(11))) ||
-             (R(s, GPIO_PIN + pad * 4) & BIT(2)))) {
+    cfg = R(s, GPIO_INPUT_SEL + signal * 4);
+    if (cfg & BIT(7)) {
+        pad = cfg & 63;
+    } else if (signal == 14) {
+        pad = 3;
+    } else {
+        return false;
+    }
+    if (!valid_pad(pad)) {
+        return false;
+    }
+    output = selected_output(s, pad);
+    if (output >= 0 && output < ESP32_GPIO_OUTPUTS &&
+        s->analytic_clock[output]) {
+        gpio_materialize_analytic_clock_pads(s, UINT64_C(1) << pad);
+        if ((R(s, GPIO_OUTPUT_SEL + pad * 4) & (BIT(10) | BIT(11))) ||
+            (R(s, GPIO_PIN + pad * 4) & BIT(2))) {
             return true;
         }
-        if (s->drive[pad] != ESP32_PAD_Z ||
-            s->external_resolved[pad] != ESP32_PAD_Z) {
-            return true;
-        }
-        if (R(s, GPIO_PIN + pad * 4) & (7 << 7)) {
-            return true;
-        }
+    }
+    if (s->drive[pad] != ESP32_PAD_Z ||
+        s->external_resolved[pad] != ESP32_PAD_Z) {
+        return true;
+    }
+    if (R(s, GPIO_PIN + pad * 4) & (7 << 7)) {
+        return true;
     }
     return false;
 }
@@ -1027,10 +1143,21 @@ bool esp32_gpio_input_is_static(Esp32GpioState *s, unsigned signal)
 
 unsigned esp32_gpio_get_input_level(Esp32GpioState *s, unsigned signal)
 {
+    uint32_t cfg;
+    unsigned pad;
+
     if (!s || signal >= ESP32_GPIO_SIGNALS) {
         return 0;
     }
-    gpio_materialize_analytic_clocks(s);
+    cfg = R(s, GPIO_INPUT_SEL + signal * 4);
+    if (cfg & BIT(7)) {
+        pad = cfg & 63;
+        if (valid_pad(pad) && selected_output(s, pad) != 256) {
+            gpio_materialize_analytic_clocks(s);
+        }
+    } else if (signal == 14 && selected_output(s, 3) != 256) {
+        gpio_materialize_analytic_clocks(s);
+    }
     return matrix_input(s, signal);
 }
 
@@ -1130,12 +1257,6 @@ void esp32_gpio_remove_serial_frame_observer(Esp32GpioState *s,
     }
 }
 
-static bool gpio_output_inverted(Esp32GpioState *s, unsigned pad)
-{
-    return mux_function(s, pad) == 2 &&
-           (R(s, GPIO_OUTPUT_SEL + pad * 4) & BIT(9));
-}
-
 void esp32_gpio_publish_serial_frame(Esp32GpioState *s,
                                      unsigned bclk_signal,
                                      unsigned ws_signal,
@@ -1163,21 +1284,26 @@ void esp32_gpio_publish_serial_frame(Esp32GpioState *s,
         unsigned dp = observer->data_pad;
         uint64_t frame_data = data_bits;
         uint64_t frame_ws = ws_bits;
+        bool uses_data = (s->output_pads[data_signal] & (UINT64_C(1) << dp)) != 0;
+        bool static_data = !uses_data && !gpio_output_inverted(s, bp) &&
+                           gpio_pad_is_static_binary(s, dp);
         if (!(s->output_pads[bclk_signal] & (UINT64_C(1) << bp)) ||
             !(s->output_pads[ws_signal] & (UINT64_C(1) << wp)) ||
-            !(s->output_pads[data_signal] & (UINT64_C(1) << dp)) ||
+            (!uses_data && !static_data) ||
             s->drive[bp] >= ESP32_PAD_Z || s->drive[wp] >= ESP32_PAD_Z ||
-            s->drive[dp] >= ESP32_PAD_Z ||
             s->external_resolved[bp] != ESP32_PAD_Z ||
             s->external_resolved[wp] != ESP32_PAD_Z ||
-            s->external_resolved[dp] != ESP32_PAD_Z) {
+            (uses_data && (s->drive[dp] >= ESP32_PAD_Z ||
+                           s->external_resolved[dp] != ESP32_PAD_Z))) {
             continue;
         }
         bool bclk_inverted = gpio_output_inverted(s, bp);
         if (gpio_output_inverted(s, wp)) {
             frame_ws ^= mask;
         }
-        if (gpio_output_inverted(s, dp)) {
+        if (static_data) {
+            frame_data = s->resolved[dp] == ESP32_PAD_HIGH ? mask : 0;
+        } else if (gpio_output_inverted(s, dp)) {
             frame_data ^= mask;
         }
         observer->callback(observer->opaque, frame_data, frame_ws, bit_count,

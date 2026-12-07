@@ -181,6 +181,53 @@ static void trace_failure(void)
     g_assert_nonnull(strstr(error, "ESP32 pin trace '/dev/full'"));
 }
 
+static void loopback_routing(void)
+{
+    QTestState *q = qtest_init("-machine esp32 -serial none -display none -nic none");
+    /* GPIO19 (0x74), GPIO18 (0x70), GPIO25 (0x24): function 2 + input enable. */
+    qtest_writel(q, MUX + 0x74, (2 << 12) | (1 << 9));
+    qtest_writel(q, MUX + 0x70, (2 << 12) | (1 << 9));
+    qtest_writel(q, MUX + 0x24, (2 << 12) | (1 << 9));
+
+    /* Route GPIO19 -> SIG_IN_FUNC226 (226) -> GPIO18. */
+    qtest_writel(q, GPIO + 0x130 + 226 * 4, 19 | (1 << 7));
+    qtest_writel(q, GPIO + 0x530 + 18 * 4, 226);
+
+    qtest_set_irq_in(q, "/machine/soc/gpio", "pad-drive", 19, 0);
+    g_assert_false(digital(q, 18));
+    qtest_set_irq_in(q, "/machine/soc/gpio", "pad-drive", 19, 1);
+    g_assert_true(digital(q, 18));
+    qtest_set_irq_in(q, "/machine/soc/gpio", "pad-drive", 19, 0);
+    g_assert_false(digital(q, 18));
+
+    /* Input inversion (bit 6) and output inversion (bit 9). */
+    qtest_writel(q, GPIO + 0x130 + 226 * 4, 19 | (1 << 7) | (1 << 6));
+    g_assert_true(digital(q, 18));
+    qtest_writel(q, GPIO + 0x530 + 18 * 4, 226 | (1 << 9));
+    g_assert_false(digital(q, 18));
+
+    /* Chained loopback: GPIO19 -> 224 -> GPIO25 -> 225 -> GPIO18. */
+    qtest_writel(q, GPIO + 0x130 + 224 * 4, 19 | (1 << 7));
+    qtest_writel(q, GPIO + 0x530 + 25 * 4, 224);
+    qtest_writel(q, GPIO + 0x130 + 225 * 4, 25 | (1 << 7));
+    qtest_writel(q, GPIO + 0x530 + 18 * 4, 225);
+    qtest_set_irq_in(q, "/machine/soc/gpio", "pad-drive", 19, 1);
+    g_assert_true(digital(q, 25));
+    g_assert_true(digital(q, 18));
+    qtest_set_irq_in(q, "/machine/soc/gpio", "pad-drive", 19, 0);
+    g_assert_false(digital(q, 25));
+    g_assert_false(digital(q, 18));
+
+    /* Constant inputs (0x38 high, 0x30 low). */
+    qtest_writel(q, GPIO + 0x130 + 226 * 4, 0x38 | (1 << 7));
+    qtest_writel(q, GPIO + 0x530 + 18 * 4, 226);
+    g_assert_true(digital(q, 18));
+    qtest_writel(q, GPIO + 0x130 + 226 * 4, 0x30 | (1 << 7));
+    g_assert_false(digital(q, 18));
+
+    qtest_quit(q);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -188,5 +235,6 @@ int main(int argc, char **argv)
     g_test_add_func("/esp32/trace-host-write-failure", trace_failure);
     g_test_add_func("/esp32/live-output-routing", live_output_routing);
     g_test_add_func("/esp32/live-input-routing", live_input_routing);
+    g_test_add_func("/esp32/loopback-routing", loopback_routing);
     return g_test_run();
 }

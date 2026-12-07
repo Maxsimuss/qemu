@@ -171,6 +171,12 @@ struct Esp32Tas5828m {
     bool bq_write_active;
     /* DF1 state per channel per BQ: x1, x2, y1, y2. */
     double bq_state[2][NBQ][4];
+    bool dsp_dirty;
+    bool bq_all_zero;
+    bool bq_identity[2][NBQ];
+    double bq_coef_cache[2][NBQ][5];
+    double mix_ltl, mix_rtl, mix_ltr, mix_rtr;
+    double ch_vol[2];
     uint32_t peak[2];
 
     uint8_t phase, next, bits, shift, pointer;
@@ -397,22 +403,61 @@ static bool store_frame(Esp32Tas5828m *s, uint32_t left, uint32_t right)
 
 /* ---------------------------------------------------------- DSP path */
 
-static double bq_coef(Esp32Tas5828m *s, unsigned ch, unsigned bq, unsigned k)
+static double dig_vol_lut[256];
+static bool dig_vol_lut_ready;
+
+static void init_dig_vol_lut(void)
 {
-    unsigned bank = (s->ram8c[6][0x5C] != 0) ? 0 : ch;
-    uint8_t page = bq_map[bank][bq][0];
-    uint8_t base = bq_map[bank][bq][1];
-    return f5_27(be32(&s->ramaa[page][base + 4 * k]));
+    if (dig_vol_lut_ready) {
+        return;
+    }
+    for (unsigned dv = 0; dv < 256; dv++) {
+        dig_vol_lut[dv] = (dv == 0xFF) ? 0.0 :
+            pow(10.0, (0x30 - (int)dv) * 0.5 / 20.0);
+    }
+    dig_vol_lut_ready = true;
 }
 
-static double run_bq(Esp32Tas5828m *s, unsigned ch, unsigned bq, double x)
+static void dsp_refresh_cache(Esp32Tas5828m *s)
+{
+    s->mix_ltl = f9_23(be32(&s->ram8c[9][0x74]));
+    s->mix_rtl = f9_23(be32(&s->ram8c[9][0x78]));
+    s->mix_ltr = f9_23(be32(&s->ram8c[9][0x7C]));
+    s->mix_rtr = f9_23(be32(&s->ram8c[10][0x08]));
+    s->ch_vol[0] = f9_23(be32(&s->ram8c[6][0x64]));
+    s->ch_vol[1] = f9_23(be32(&s->ram8c[6][0x68]));
+    for (unsigned bank = 0; bank < 2; bank++) {
+        for (unsigned b = 0; b < NBQ; b++) {
+            uint8_t page = bq_map[bank][b][0];
+            uint8_t base = bq_map[bank][b][1];
+            double *c = s->bq_coef_cache[bank][b];
+            for (unsigned k = 0; k < 5; k++) {
+                c[k] = f5_27(be32(&s->ramaa[page][base + 4 * k]));
+            }
+            s->bq_identity[bank][b] = c[0] == 1.0 && c[1] == 0.0 &&
+                c[2] == 0.0 && c[3] == 0.0 && c[4] == 0.0;
+        }
+    }
+    s->dsp_dirty = false;
+}
+
+static inline double run_bq(Esp32Tas5828m *s, unsigned ch, unsigned bank,
+                            unsigned bq, double x)
 {
     double *st = s->bq_state[ch][bq];
-    double y = bq_coef(s, ch, bq, 0) * x +
-               bq_coef(s, ch, bq, 1) * st[0] +
-               bq_coef(s, ch, bq, 2) * st[1] +
-               bq_coef(s, ch, bq, 3) * st[2] +
-               bq_coef(s, ch, bq, 4) * st[3];
+    if (s->bq_identity[bank][bq]) {
+        st[1] = st[0];
+        st[0] = x;
+        st[3] = st[2];
+        st[2] = x;
+        return x;
+    }
+    const double *c = s->bq_coef_cache[bank][bq];
+    double y = c[0] * x +
+               c[1] * st[0] +
+               c[2] * st[1] +
+               c[3] * st[2] +
+               c[4] * st[3];
     st[1] = st[0];
     st[0] = x;
     st[3] = st[2];
@@ -424,28 +469,36 @@ static double run_bq(Esp32Tas5828m *s, unsigned ch, unsigned bq, double x)
 static void dsp_process(Esp32Tas5828m *s, double inL, double inR,
                         double *outL, double *outR)
 {
-    double ltl = f9_23(be32(&s->ram8c[9][0x74]));
-    double rtl = f9_23(be32(&s->ram8c[9][0x78]));
-    double ltr = f9_23(be32(&s->ram8c[9][0x7C]));
-    double rtr = f9_23(be32(&s->ram8c[10][0x08]));
-    double l = inL * ltl + inR * rtl;
-    double r = inL * ltr + inR * rtr;
+    if (s->dsp_dirty) {
+        dsp_refresh_cache(s);
+    }
+    if (inL == 0.0 && inR == 0.0 && s->bq_all_zero) {
+        *outL = 0.0;
+        *outR = 0.0;
+        return;
+    }
+    double l = inL * s->mix_ltl + inR * s->mix_rtl;
+    double r = inL * s->mix_ltr + inR * s->mix_rtr;
 
     if (s->ram8c[6][0x60] == 0) {
-        for (unsigned b = 0; b < NBQ; b++) {
-            l = run_bq(s, 0, b, l);
+        unsigned rbank = (s->ram8c[6][0x5C] != 0) ? 0 : 1;
+        if (l != 0.0 || r != 0.0) {
+            s->bq_all_zero = false;
         }
         for (unsigned b = 0; b < NBQ; b++) {
-            r = run_bq(s, 1, b, r);
+            l = run_bq(s, 0, 0, b, l);
+        }
+        for (unsigned b = 0; b < NBQ; b++) {
+            r = run_bq(s, 1, rbank, b, r);
         }
     }
-    l *= f9_23(be32(&s->ram8c[6][0x64]));
-    r *= f9_23(be32(&s->ram8c[6][0x68]));
+    l *= s->ch_vol[0];
+    r *= s->ch_vol[1];
     uint8_t dv = s->ctrl[R_DIG_VOL];
     if (s->ctrl[R_DEVICE_CTRL2] & BIT(3)) {
         dv = 0xFF;
     }
-    double dg = (dv == 0xFF) ? 0.0 : pow(10.0, (0x30 - (int)dv) * 0.5 / 20.0);
+    double dg = dig_vol_lut[dv];
     l *= dg;
     r *= dg;
     uint8_t dpath = s->ctrl[R_SAP_CTRL3];
@@ -660,15 +713,17 @@ static void frame_complete(Esp32Tas5828m *s, uint32_t right)
         dl = slot_to_float(s->pending_left, depth);
         dr = slot_to_float(s->pending_right, depth);
         dsp_process(s, dl, dr, &pl, &pr);
-        if (!store_frame(s, float_to_slot(pl, depth),
-                         float_to_slot(pr, depth))) {
+        uint32_t sl = s->fd >= 0 ? float_to_slot(pl, depth) : 0;
+        uint32_t sr = s->fd >= 0 ? float_to_slot(pr, depth) : 0;
+        if (!store_frame(s, sl, sr)) {
             return;
         }
     }
     dl = slot_to_float(left, depth);
     dr = slot_to_float(right, depth);
     dsp_process(s, dl, dr, &pl, &pr);
-    store_frame(s, float_to_slot(pl, depth), float_to_slot(pr, depth));
+    store_frame(s, s->fd >= 0 ? float_to_slot(pl, depth) : 0,
+                s->fd >= 0 ? float_to_slot(pr, depth) : 0);
 }
 
 static void slot_complete(Esp32Tas5828m *s)
@@ -685,10 +740,19 @@ static void slot_complete(Esp32Tas5828m *s)
     }
 }
 
+static inline uint64_t nominal_bit_ns(unsigned depth)
+{
+    switch (depth) {
+    case 16: return 1000000000ull / (48000ull * 32);
+    case 24: return 1000000000ull / (48000ull * 48);
+    default: return 1000000000ull / (48000ull * 64);
+    }
+}
+
 static void bclk_rise(Esp32Tas5828m *s, int64_t now)
 {
     unsigned depth = tas_depth(s) ? tas_depth(s) : 32;
-    uint64_t nominal = 1000000000ull / (48000ull * 2 * depth);
+    uint64_t nominal = nominal_bit_ns(depth);
     bool ws_high, bit, change;
 
     if (s->bclk_seen && (uint64_t)(now - s->last_bclk_ns) >
@@ -750,18 +814,25 @@ static void bclk_rise(Esp32Tas5828m *s, int64_t now)
     }
 }
 
-static uint64_t serial_half_step(uint64_t *phase, uint64_t numerator,
-                                 uint64_t denominator)
+static inline uint32_t rev32(uint32_t v)
 {
-    if (numerator <= UINT64_MAX - *phase) {
-        uint64_t accumulated = *phase + numerator;
-        uint64_t ns = accumulated / denominator;
-        *phase = accumulated % denominator;
-        return ns;
+    v = ((v & UINT32_C(0x55555555)) << 1) | ((v >> 1) & UINT32_C(0x55555555));
+    v = ((v & UINT32_C(0x33333333)) << 2) | ((v >> 2) & UINT32_C(0x33333333));
+    v = ((v & UINT32_C(0x0f0f0f0f)) << 4) | ((v >> 4) & UINT32_C(0x0f0f0f0f));
+    v = ((v & UINT32_C(0x00ff00ff)) << 8) | ((v >> 8) & UINT32_C(0x00ff00ff));
+    return (v << 16) | (v >> 16);
+}
+
+static inline uint64_t serial_half_step_fast(uint64_t *phase, uint64_t whole,
+                                             uint64_t rem, uint64_t den)
+{
+    uint64_t ns = whole;
+    if (rem >= den - *phase) {
+        *phase -= den - rem;
+        ns++;
+    } else {
+        *phase += rem;
     }
-    __uint128_t accumulated = (__uint128_t)*phase + numerator;
-    uint64_t ns = accumulated / denominator;
-    *phase = accumulated % denominator;
     return ns;
 }
 
@@ -771,18 +842,74 @@ static void serial_frame(void *opaque, uint64_t data_bits, uint64_t ws_bits,
                          uint64_t remainder, bool bclk_inverted)
 {
     Esp32Tas5828m *s = opaque;
-    uint64_t phase = remainder;
-    int64_t now = first_rising_ns;
-    uint64_t before_phase = phase;
-    int64_t ws_falling = now - serial_half_step(&before_phase, half_num,
-                                                 half_den);
 
     if (s->pdn_state != PDN_TIED_HIGH && s->pdn_state != PDN_HIGH) {
         return;
     }
 
+    uint64_t step_whole = half_num / half_den;
+    uint64_t step_rem = half_num % half_den;
+    uint64_t phase = remainder % half_den;
+    int64_t now = first_rising_ns;
+
+    /* Fast path for a complete synced standard-I2S frame with no bit gap. */
+    unsigned depth = tas_depth(s);
+    if (!bclk_inverted && depth && bit_count == 2 * depth &&
+        s->synced && !s->provisional && !s->right_slot &&
+        s->slot_bits == 0 && !s->ws_prev &&
+        s->level[PIN_WS] == ESP32_PAD_LOW && s->bclk_seen) {
+        uint64_t expected_ws = (((UINT64_C(1) << depth) - 1) << (depth - 1));
+        uint64_t gap_limit = GAP_BIT_PERIODS * nominal_bit_ns(depth);
+        if (ws_bits == expected_ws &&
+            (uint64_t)(now - s->last_bclk_ns) <= gap_limit &&
+            2 * (step_whole + (step_rem ? 1 : 0)) <= gap_limit) {
+            __uint128_t ws_acc =
+                (__uint128_t)(4 * depth - 3) * half_num + phase;
+            __uint128_t last_acc = ws_acc + half_num;
+            int64_t ws_falling_last = now + (int64_t)(ws_acc / half_den);
+            int64_t now_last = now + (int64_t)(last_acc / half_den);
+            uint32_t left_val, right_val;
+
+            if (data_bits == 0) {
+                left_val = 0;
+                right_val = 0;
+            } else if (data_bits == UINT64_MAX) {
+                uint32_t full = depth == 32 ? UINT32_MAX :
+                                ((UINT32_C(1) << depth) - 1);
+                left_val = full;
+                right_val = full;
+            } else {
+                left_val = rev32((uint32_t)data_bits) >> (32 - depth);
+                right_val = rev32((uint32_t)(data_bits >> depth)) >>
+                            (32 - depth);
+            }
+
+            s->bclk_rises += 2 * depth - 1;
+            ws_fell(s, ws_falling_last);
+            s->bclk_rises++;
+            s->last_bclk_ns = now_last;
+            s->stream_edges += 2 * depth;
+            s->left_value = left_val;
+            s->left_valid = true;
+            frame_complete(s, right_val);
+            s->ws_prev = false;
+            s->right_slot = false;
+            s->slot_bits = 0;
+            s->slot_shift = 0;
+            s->level[PIN_WS] = ESP32_PAD_LOW;
+            s->level[PIN_DATA] = ((data_bits >> (2 * depth - 1)) & 1) ?
+                                 ESP32_PAD_HIGH : ESP32_PAD_LOW;
+            s->level[PIN_BCLK] = ESP32_PAD_LOW;
+            return;
+        }
+    }
+
+    uint64_t before_phase = phase;
+    int64_t ws_falling = now - serial_half_step_fast(&before_phase, step_whole,
+                                                     step_rem, half_den);
+
     if (bclk_inverted) {
-        now += serial_half_step(&phase, half_num, half_den);
+        now += serial_half_step_fast(&phase, step_whole, step_rem, half_den);
     }
     for (unsigned i = 0; i < bit_count; i++) {
         bool ws = (ws_bits >> i) & 1;
@@ -796,8 +923,10 @@ static void serial_frame(void *opaque, uint64_t data_bits, uint64_t ws_bits,
         s->level[PIN_BCLK] = ESP32_PAD_HIGH;
         s->bclk_rises++;
         bclk_rise(s, now);
-        uint64_t first_ns = serial_half_step(&phase, half_num, half_den);
-        uint64_t second_ns = serial_half_step(&phase, half_num, half_den);
+        uint64_t first_ns = serial_half_step_fast(&phase, step_whole, step_rem,
+                                                  half_den);
+        uint64_t second_ns = serial_half_step_fast(&phase, step_whole, step_rem,
+                                                   half_den);
         ws_falling = now + first_ns;
         now += first_ns + second_ns;
     }
@@ -915,6 +1044,8 @@ static void dsp_init_defaults(Esp32Tas5828m *s)
         }
     }
     memset(s->bq_state, 0, sizeof(s->bq_state));
+    s->bq_all_zero = true;
+    s->dsp_dirty = true;
     s->peak[0] = s->peak[1] = 0;
 }
 
@@ -1058,6 +1189,7 @@ static void reg_write(Esp32Tas5828m *s, uint8_t reg, uint8_t value)
                 tas_reset_regs(s);
                 dsp_init_defaults(s);
                 memset(s->bq_state, 0, sizeof(s->bq_state));
+                s->bq_all_zero = true;
                 memset(s->peak, 0, sizeof(s->peak));
                 g_free(s->coefficient_safety);
                 s->coefficient_safety = g_strdup("not-checked");
@@ -1110,6 +1242,7 @@ static void reg_write(Esp32Tas5828m *s, uint8_t reg, uint8_t value)
         return;
     }
     *p = value;
+    s->dsp_dirty = true;
 }
 
 static uint8_t reg_read(Esp32Tas5828m *s, uint8_t reg)
@@ -1410,6 +1543,8 @@ static bool tas_get_audio_active(Object *obj, Error **errp)
 static void tas_realize(DeviceState *dev, Error **errp)
 {
     Esp32Tas5828m *s = ESP32_TAS5828M(dev);
+
+    init_dig_vol_lut();
 
     if (!s->gpio) {
         error_setg(errp, "esp32-tas5828m needs the 'gpio' link");

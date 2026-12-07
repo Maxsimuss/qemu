@@ -145,6 +145,10 @@ bool esp32_gpio_output_needs_edges(Esp32GpioState *s, unsigned signal);
 bool esp32_gpio_output_needs_edges_except_input(Esp32GpioState *s,
                                                unsigned signal,
                                                unsigned input_signal);
+bool esp32_gpio_serial_observers_need_edges(Esp32GpioState *s,
+                                            unsigned bclk_signal,
+                                            unsigned ws_signal,
+                                            unsigned data_signal);
 bool esp32_gpio_output_feeds_input(Esp32GpioState *s, unsigned output_signal,
                                    unsigned input_signal);
 bool esp32_gpio_input_needs_edges(Esp32GpioState *s, unsigned signal);

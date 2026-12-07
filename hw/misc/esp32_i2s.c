@@ -1071,8 +1071,26 @@ static void rx_analytic_slave_frame(Esp32I2SState *s)
     /* The timer is armed for this frame's final BCLK sample edge.  DIN is
      * stable for this analytic interval; WS is the TX serializer's actual
      * per-word pattern, including its configured polarity and delay. */
-    s->input_level[4] = esp32_gpio_get_input_level_at(s->gpio, din,
-        qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+    s->input_level[4] = esp32_gpio_get_input_level(s->gpio, din);
+    unsigned bits = sample_bits(s, false);
+    if (s->rx.synchronized && s->rx.analytic_sample_progress == 0 &&
+        (REG(s, CONF) & BIT(18)) &&
+        tx->analytic_frame_count == 2 * bits && bits && bits <= 32 &&
+        !(REG(s, CONF) & (BIT(9) | BIT(13))) && (REG(s, CONF) & BIT(11)) &&
+        s->rx.slot == 1 && s->rx.bit == bits && s->rx.phase == 0 &&
+        !s->rx.previous_ws) {
+        uint64_t expected_ws = (((UINT64_C(1) << bits) - 1) << (bits - 1));
+        if (tx->analytic_frame_ws == expected_ws) {
+            uint32_t word = s->input_level[4] ?
+                            (UINT32_MAX << (32 - bits)) : 0;
+            s->rx.frame[0] = word;
+            s->rx.frame[1] = word;
+            s->tx.ws_level = 0;
+            rx_store_frame(s);
+            s->rx.analytic_sample_progress = tx->analytic_frame_count;
+            return;
+        }
+    }
     for (unsigned i = s->rx.analytic_sample_progress;
          i < tx->analytic_frame_count; i++) {
         s->tx.ws_level = (tx->analytic_frame_ws >> i) & 1;
@@ -1327,19 +1345,17 @@ static bool tx_analytic_eligible(Esp32I2SState *s)
                                       signal_bck(s, false)) &&
         esp32_gpio_output_feeds_input(s->gpio, signal_ws(s, true),
                                       signal_ws(s, false));
-    bool slave_rx = (REG(s, CONF) & BIT(18)) &&
-        channel_running(s, false) && !master(s, false) &&
+    bool rx_slave_shared = (REG(s, CONF) & BIT(18)) &&
+        channel_running(s, false) && !master(s, false);
+    bool slave_rx = rx_slave_shared &&
         sample_bits(s, true) == sample_bits(s, false) &&
-        esp32_gpio_output_feeds_input(s->gpio, signal_bck(s, true),
-                                      signal_bck(s, false)) &&
-        esp32_gpio_output_feeds_input(s->gpio, signal_ws(s, true),
-                                      signal_ws(s, false)) &&
         esp32_gpio_input_is_static(s->gpio,
             (s->controller ? 166 : 140) + 15);
     bool analytic_rx = paired_rx || slave_rx;
 
     return channel_running(s, true) && master(s, true) &&
            esp32_i2s_mode_supported(s) && !(REG(s, CONF2) & BIT(5)) &&
+           (!rx_slave_shared || slave_rx) &&
            !(analytic_rx ?
              esp32_gpio_output_needs_edges_except_input(s->gpio,
                  signal_bck(s, true), signal_bck(s, false)) :
@@ -1348,7 +1364,10 @@ static bool tx_analytic_eligible(Esp32I2SState *s)
              esp32_gpio_output_needs_edges_except_input(s->gpio,
                  signal_ws(s, true), signal_ws(s, false)) :
              esp32_gpio_output_needs_edges(s->gpio, signal_ws(s, true))) &&
-           !esp32_gpio_output_needs_edges(s->gpio, signal_data(s, true));
+           !esp32_gpio_output_needs_edges(s->gpio, signal_data(s, true)) &&
+           !esp32_gpio_serial_observers_need_edges(s->gpio,
+               signal_bck(s, true), signal_ws(s, true),
+               signal_data(s, true));
 }
 
 static bool rx_analytic_paired(Esp32I2SState *s)
@@ -1367,8 +1386,8 @@ static bool rx_analytic_paired(Esp32I2SState *s)
            !esp32_gpio_input_needs_edges(s->gpio, din);
 }
 
-/* TX master clocks can also batch RX samples when the RX block is a slave
- * wired to those clock pads and DIN is a stable resolved physical input. */
+/* TX master clocks can also batch RX samples when CONF.SIG_LOOPBACK shares
+ * TX clocks internally with an RX slave and DIN is a stable physical input. */
 static bool rx_analytic_tx_slave(Esp32I2SState *s)
 {
     unsigned din = (s->controller ? 166 : 140) + 15;
@@ -1377,10 +1396,6 @@ static bool rx_analytic_tx_slave(Esp32I2SState *s)
            channel_running(s, true) && master(s, true) &&
            channel_running(s, false) && !master(s, false) &&
            sample_bits(s, true) == sample_bits(s, false) &&
-           esp32_gpio_output_feeds_input(s->gpio, signal_bck(s, true),
-                                         signal_bck(s, false)) &&
-           esp32_gpio_output_feeds_input(s->gpio, signal_ws(s, true),
-                                         signal_ws(s, false)) &&
            esp32_gpio_input_is_static(s->gpio, din);
 }
 
@@ -1497,11 +1512,12 @@ static void tx_analytic_to_edges(Esp32I2SState *s, int64_t now)
     uint64_t next_remainder = c->clock_remainder;
 
     tx_analytic_publish_until(s, now);
-    c->analytic_clock = false;
     if (s->rx.analytic_paired && !master(s, false)) {
+        rx_analytic_slave_until(s, now, s->input_level[4]);
         s->rx.analytic_paired = false;
         timer_del(s->rx.timer);
     }
+    c->analytic_clock = false;
     if (c->analytic_frame_half_num && c->analytic_frame_half_den &&
         now >= c->analytic_frame_origin) {
         __uint128_t elapsed = now - c->analytic_frame_origin;
