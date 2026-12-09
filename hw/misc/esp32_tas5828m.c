@@ -169,6 +169,7 @@ struct Esp32Tas5828m {
     uint8_t bq_write_page, bq_write_base, bq_write_start;
     unsigned bq_write_count;
     bool bq_write_active;
+    bool trace_partial;     /* register write log: DSP word not complete */
     /* DF1 state per channel per BQ: x1, x2, y1, y2. */
     double bq_state[2][NBQ][4];
     bool dsp_dirty;
@@ -1150,6 +1151,592 @@ static uint8_t *dsp_ptr(Esp32Tas5828m *s, uint8_t book, uint8_t page,
     return NULL;
 }
 
+/* ------------------------------------------------------ register write log */
+
+/*
+ * Every register write is printed to stderr in readable form. This is
+ * logging only: it never changes the model state.
+ *
+ * Control registers (book 0x00, page 0x00): names and bit fields come from
+ * datasheet SLASEX7 section 8.1.
+ * DSP RAM: names and number formats come from SLUUDB4 appendix A.2 (process
+ * flows 2, 3, 6 and 7, 96 kHz). The firmware selects these flows with
+ * DSP_CTRL.USER_DEFINED_PROCESSING_RATE = 96k. DSP RAM locations that are
+ * not in this table are printed as raw 32-bit words.
+ */
+
+typedef struct {
+    uint8_t reg;
+    const char *name;
+} CtrlRegName;
+
+/* A bit field of a control register. values[] names the field values. */
+typedef struct {
+    uint8_t reg, lsb, width;
+    const char *name;
+    const char *const *values;
+    uint8_t nvalues;
+} CtrlField;
+
+static const char *const v_fsw[] = {
+    "384kHz", NULL, "480kHz", "576kHz", "768kHz",
+};
+static const char *const v_pbtl[] = { "BTL", "PBTL" };
+static const char *const v_damp_mod[] = { "BD", "1SPW", "HYBRID" };
+static const char *const v_state[] = { "DEEP_SLEEP", "SLEEP", "HIZ", "PLAY" };
+static const char *const v_drop_state[] = { "KEEP_PLAY", "HIZ" };
+static const char *const v_drop_avg[] = { "1", "16", "32", "64" };
+static const char *const v_auto_inc[] = { "ENABLED", "DISABLED" };
+static const char *const v_sclk_ratio[] = {
+    [3] = "32FS", [5] = "64FS", [7] = "128FS", [9] = "256FS", [11] = "512FS",
+};
+static const char *const v_fsmode[] = {
+    [0] = "AUTO", [6] = "32kHz", [8] = "44.1kHz", [9] = "48kHz",
+    [10] = "88.2kHz", [11] = "96kHz", [12] = "176.4kHz", [13] = "192kHz",
+};
+static const char *const v_sdout[] = { "POST_DSP", "PRE_DSP" };
+static const char *const v_format[] = { "I2S", "TDM", "RTJ", "LTJ" };
+static const char *const v_wordlen[] = { "16bit", "20bit", "24bit", "32bit" };
+static const char *const v_left_dac[] = { "ZERO", "LEFT", "RIGHT" };
+static const char *const v_right_dac[] = { "ZERO", "RIGHT", "LEFT" };
+static const char *const v_proc_rate[] = { "INPUT", "48k", "96k", "192k" };
+static const char *const v_ramp_speed[] = { "1FS", "2FS", "4FS", "INSTANT" };
+static const char *const v_ramp_step[] = { "4dB", "2dB", "1dB", "0.5dB" };
+static const char *const v_mute_time[] = {
+    "11.5ms", "53ms", "106.5ms", "266.5ms",
+    "0.535s", "1.065s", "2.665s", "5.33s",
+};
+static const char *const v_bandwidth[] = {
+    "100kHz", "80kHz", "120kHz", "175kHz",
+};
+static const char *const v_pwm_phase[] = { "OUT_OF_PHASE", "IN_PHASE" };
+static const char *const v_gpio_sel[] = {
+    [0] = "OFF_LOW", [8] = "WARNZ", [9] = "SDOUT", [11] = "FAULTZ",
+    [12] = "PVDD_DROP", [13] = "CLASS_H",
+};
+static const char *const v_gpio_in[] = { "NA", "GPIO1", "GPIO2", "GPIO0" };
+static const char *const v_sync_sel[] = { "GPIO", "INTERNAL" };
+static const char *const v_cbc_level[] = { "80%", "40%", "60%" };
+
+static const CtrlRegName ctrl_names[] = {
+    {0x01, "RESET_CTRL"},
+    {0x02, "DEVICE_CTRL1"},
+    {0x03, "DEVICE_CTRL2"},
+    {0x04, "PVDD_DROP_DETECTION_CTRL1"},
+    {0x05, "PVDD_DROP_DETECTION_CTRL2"},
+    {0x0F, "I2C_PAGE_AUTO_INC"},
+    {0x28, "SIG_CH_CTRL"},
+    {0x29, "CLOCK_DET_CTRL"},
+    {0x30, "SDOUT_SEL"},
+    {0x31, "I2S_CTRL"},
+    {0x33, "SAP_CTRL1"},
+    {0x34, "SAP_CTRL2"},
+    {0x35, "SAP_CTRL3"},
+    {0x37, "FS_MON"},
+    {0x38, "BCK_MON"},
+    {0x39, "CLKDET_STATUS"},
+    {0x40, "DSP_PGM_MODE"},
+    {0x46, "DSP_CTRL"},
+    {0x4C, "DAC_GAIN"},
+    {0x4E, "DIG_VOL_CTRL1"},
+    {0x4F, "DIG_VOL_CTRL2"},
+    {0x50, "AUTO_MUTE_CTRL"},
+    {0x51, "AUTO_MUTE_TIME"},
+    {0x53, "ANA_CTRL"},
+    {0x54, "AGAIN"},
+    {0x5E, "PVDD_ADC"},
+    {0x60, "GPIO_CTRL"},
+    {0x61, "GPIO1_SEL"},
+    {0x62, "GPIO2_SEL"},
+    {0x63, "GPIO0_SEL"},
+    {0x64, "GPIO_INPUT_SEL"},
+    {0x65, "GPIO_OUT"},
+    {0x66, "GPIO_OUT_INV"},
+    {0x67, "DIE_ID"},
+    {0x68, "POWER_STATE"},
+    {0x69, "AUTOMUTE_STATE"},
+    {0x6A, "PHASE_CTRL"},
+    {0x6B, "SS_CTRL0"},
+    {0x6C, "SS_CTRL1"},
+    {0x6D, "SS_CTRL2"},
+    {0x6E, "SS_CTRL3"},
+    {0x6F, "SS_CTRL4"},
+    {0x70, "CHAN_FAULT"},
+    {0x71, "GLOBAL_FAULT1"},
+    {0x72, "GLOBAL_FAULT2"},
+    {0x73, "WARNING"},
+    {0x74, "PIN_CONTROL1"},
+    {0x75, "PIN_CONTROL2"},
+    {0x76, "MISC_CONTROL"},
+    {0x77, "CBC_CONTROL"},
+    {0x78, "FAULT_CLEAR"},
+};
+
+/* Reserved fields are left out. A field without values[] prints a number. */
+static const CtrlField ctrl_fields[] = {
+    {0x01, 4, 1, "RST_DIG_CORE", NULL, 0},
+    {0x01, 0, 1, "RST_REG", NULL, 0},
+
+    {0x02, 4, 3, "FSW_SEL", v_fsw, ARRAY_SIZE(v_fsw)},
+    {0x02, 2, 1, "DAMP_PBTL", v_pbtl, ARRAY_SIZE(v_pbtl)},
+    {0x02, 0, 2, "DAMP_MOD", v_damp_mod, ARRAY_SIZE(v_damp_mod)},
+
+    {0x03, 4, 1, "DIS_DSP", NULL, 0},
+    {0x03, 3, 1, "MUTE", NULL, 0},
+    {0x03, 0, 2, "CTRL_STATE", v_state, ARRAY_SIZE(v_state)},
+
+    {0x04, 3, 1, "DET_STATE_CTRL", v_drop_state, ARRAY_SIZE(v_drop_state)},
+    {0x04, 1, 2, "DET_AVE_SAMPLES", v_drop_avg, ARRAY_SIZE(v_drop_avg)},
+    {0x04, 0, 1, "DET_ENABLE", NULL, 0},
+
+    {0x0F, 3, 1, "PAGE_AUTOINC_REG", v_auto_inc, ARRAY_SIZE(v_auto_inc)},
+
+    {0x28, 4, 4, "SCLK_RATIO_CONFIGURE", v_sclk_ratio,
+     ARRAY_SIZE(v_sclk_ratio)},
+    {0x28, 0, 4, "FSMODE", v_fsmode, ARRAY_SIZE(v_fsmode)},
+
+    {0x29, 6, 1, "DIS_DET_PLL", NULL, 0},
+    {0x29, 5, 1, "DIS_DET_SCLK_RANGE", NULL, 0},
+    {0x29, 4, 1, "DIS_DET_FS", NULL, 0},
+    {0x29, 3, 1, "DIS_DET_SCLK", NULL, 0},
+    {0x29, 2, 1, "DIS_DET_MISS", NULL, 0},
+
+    {0x30, 0, 1, "SDOUT_SEL", v_sdout, ARRAY_SIZE(v_sdout)},
+
+    {0x31, 5, 1, "SCLK_INV", NULL, 0},
+
+    {0x33, 7, 1, "I2S_SHIFT_MSB", NULL, 0},
+    {0x33, 4, 2, "DATA_FORMAT", v_format, ARRAY_SIZE(v_format)},
+    {0x33, 2, 2, "I2S_LRCLK_PULSE", NULL, 0},
+    {0x33, 0, 2, "WORD_LENGTH", v_wordlen, ARRAY_SIZE(v_wordlen)},
+
+    {0x34, 0, 8, "I2S_SHIFT", NULL, 0},
+
+    {0x35, 4, 2, "LEFT_DAC_DPATH", v_left_dac, ARRAY_SIZE(v_left_dac)},
+    {0x35, 0, 2, "RIGHT_DAC_DPATH", v_right_dac, ARRAY_SIZE(v_right_dac)},
+
+    {0x40, 3, 1, "CH1_HIZ", NULL, 0},
+    {0x40, 2, 1, "CH2_HIZ", NULL, 0},
+
+    {0x46, 3, 2, "USER_DEFINED_PROCESSING_RATE", v_proc_rate,
+     ARRAY_SIZE(v_proc_rate)},
+
+    {0x4E, 6, 2, "PGA_RAMP_DOWN_SPEED", v_ramp_speed,
+     ARRAY_SIZE(v_ramp_speed)},
+    {0x4E, 4, 2, "PGA_RAMP_DOWN_STEP", v_ramp_step, ARRAY_SIZE(v_ramp_step)},
+    {0x4E, 2, 2, "PGA_RAMP_UP_SPEED", v_ramp_speed, ARRAY_SIZE(v_ramp_speed)},
+    {0x4E, 0, 2, "PGA_RAMP_UP_STEP", v_ramp_step, ARRAY_SIZE(v_ramp_step)},
+
+    {0x4F, 6, 2, "FAST_RAMP_DOWN_SPEED", v_ramp_speed,
+     ARRAY_SIZE(v_ramp_speed)},
+    {0x4F, 4, 2, "FAST_RAMP_DOWN_STEP", v_ramp_step,
+     ARRAY_SIZE(v_ramp_step)},
+
+    {0x50, 2, 1, "AUTO_MUTE_BOTH", NULL, 0},
+    {0x50, 1, 1, "AUTO_MUTE_R", NULL, 0},
+    {0x50, 0, 1, "AUTO_MUTE_L", NULL, 0},
+
+    {0x51, 4, 3, "AUTOMUTE_TIME_LEFT", v_mute_time, ARRAY_SIZE(v_mute_time)},
+    {0x51, 0, 3, "AUTOMUTE_TIME_RIGHT", v_mute_time,
+     ARRAY_SIZE(v_mute_time)},
+
+    {0x53, 5, 2, "CLASS_D_BANDWIDTH", v_bandwidth, ARRAY_SIZE(v_bandwidth)},
+    {0x53, 0, 1, "PWM_PHASE", v_pwm_phase, ARRAY_SIZE(v_pwm_phase)},
+
+    {0x54, 0, 5, "ANA_GAIN", NULL, 0},
+
+    {0x60, 2, 1, "GPIO0_OE", NULL, 0},
+    {0x60, 1, 1, "GPIO2_OE", NULL, 0},
+    {0x60, 0, 1, "GPIO1_OE", NULL, 0},
+
+    {0x61, 0, 4, "GPIO1_SEL", v_gpio_sel, ARRAY_SIZE(v_gpio_sel)},
+    {0x62, 0, 4, "GPIO2_SEL", v_gpio_sel, ARRAY_SIZE(v_gpio_sel)},
+    {0x63, 0, 4, "GPIO0_SEL", v_gpio_sel, ARRAY_SIZE(v_gpio_sel)},
+
+    {0x64, 6, 2, "GPIO_SPI_POCI_SEL", v_gpio_in, ARRAY_SIZE(v_gpio_in)},
+    {0x64, 4, 2, "GPIO_PHASE_SYNC_SEL", v_gpio_in, ARRAY_SIZE(v_gpio_in)},
+    {0x64, 2, 2, "GPIO_RESETZ_SEL", v_gpio_in, ARRAY_SIZE(v_gpio_in)},
+    {0x64, 0, 2, "GPIO_MUTEZ_SEL", v_gpio_in, ARRAY_SIZE(v_gpio_in)},
+
+    {0x65, 2, 1, "GPIO0_OUT", NULL, 0},
+    {0x65, 1, 1, "GPIO2_OUT", NULL, 0},
+    {0x65, 0, 1, "GPIO1_OUT", NULL, 0},
+
+    {0x66, 2, 1, "GPIO0_INV", NULL, 0},
+    {0x66, 1, 1, "GPIO2_INV", NULL, 0},
+    {0x66, 0, 1, "GPIO1_INV", NULL, 0},
+
+    {0x6A, 2, 2, "RAMP_PHASE_SEL", NULL, 0},
+    {0x6A, 1, 1, "PHASE_SYNC_SEL", v_sync_sel, ARRAY_SIZE(v_sync_sel)},
+    {0x6A, 0, 1, "PHASE_SYNC_EN", NULL, 0},
+
+    {0x6B, 5, 1, "SS_PRE_DIV_SEL", NULL, 0},
+    {0x6B, 4, 1, "SS_MANUAL_MODE", NULL, 0},
+    {0x6B, 1, 1, "SS_RDM_EN", NULL, 0},
+    {0x6B, 0, 1, "SS_TRI_EN", NULL, 0},
+
+    {0x6C, 4, 3, "SS_RDM_CTRL", NULL, 0},
+    {0x6C, 0, 4, "SS_TRI_CTRL", NULL, 0},
+
+    {0x6D, 0, 8, "TM_FREQ_CTRL", NULL, 0},
+
+    {0x6E, 4, 4, "SS_TM_DSTEP_CTRL", NULL, 0},
+    {0x6E, 0, 4, "SS_TM_USTEP_CTRL", NULL, 0},
+
+    {0x6F, 5, 2, "TM_AMP_CTRL", NULL, 0},
+    {0x6F, 0, 5, "SS_TM_PERIOD_BOUNDARY", NULL, 0},
+
+    {0x74, 7, 1, "MASK_OTSD", NULL, 0},
+    {0x74, 6, 1, "MASK_DVDD_UV", NULL, 0},
+    {0x74, 5, 1, "MASK_DVDD_OV", NULL, 0},
+    {0x74, 4, 1, "MASK_CLK_FAULT", NULL, 0},
+    {0x74, 2, 1, "MASK_PVDD_UV", NULL, 0},
+    {0x74, 1, 1, "MASK_DC", NULL, 0},
+    {0x74, 0, 1, "MASK_OC", NULL, 0},
+
+    {0x75, 7, 1, "CBC_FAULT_LATCH_EN", NULL, 0},
+    {0x75, 6, 1, "CBC_WARN_LATCH_EN", NULL, 0},
+    {0x75, 5, 1, "CLKFLT_LATCH_EN", NULL, 0},
+    {0x75, 4, 1, "OTSD_LATCH_EN", NULL, 0},
+    {0x75, 3, 1, "OTW_LATCH_EN", NULL, 0},
+    {0x75, 2, 1, "MASK_OTW", NULL, 0},
+    {0x75, 1, 1, "MASK_CBCW", NULL, 0},
+    {0x75, 0, 1, "MASK_CBC_FAULT", NULL, 0},
+
+    {0x76, 7, 1, "DET_STATUS_LATCH", NULL, 0},
+    {0x76, 4, 1, "OTSD_AUTO_REC_EN", NULL, 0},
+
+    {0x77, 3, 2, "CBC_LEVEL_SEL", v_cbc_level, ARRAY_SIZE(v_cbc_level)},
+    {0x77, 2, 1, "CBC_EN", NULL, 0},
+    {0x77, 1, 1, "CBC_WARN_EN", NULL, 0},
+    {0x77, 0, 1, "CBC_FAULT_EN", NULL, 0},
+
+    {0x78, 7, 1, "ANALOG_FAULT_CLEAR", NULL, 0},
+};
+
+enum { FMT_INT, FMT_Q9_23, FMT_Q1_31, FMT_Q5_27, FMT_Q2_30 };
+
+/* Indexed by the FMT_ values: printed name and number of fraction bits. */
+static const char *const fmt_name[] = {
+    "int32", "Q9.23", "Q1.31", "Q5.27", "Q2.30",
+};
+static const uint8_t fmt_frac_bits[] = { 0, 23, 31, 27, 30 };
+
+typedef struct {
+    uint8_t book, page, reg;
+    const char *name;
+    uint8_t format;
+} DspCoef;
+
+/* SLUUDB4 tables A-4 (book 0x8C) and A-5 (book 0xAA). */
+static const DspCoef dsp_coefs[] = {
+    {0x8C, 0x06, 0x58, "Bypass DC block", FMT_INT},
+    {0x8C, 0x06, 0x5C, "Gang EQ", FMT_INT},
+    {0x8C, 0x06, 0x60, "Bypass EQ", FMT_INT},
+    {0x8C, 0x06, 0x64, "CH-L Volume", FMT_Q9_23},
+    {0x8C, 0x06, 0x68, "CH-R Volume", FMT_Q9_23},
+    {0x8C, 0x06, 0x6C, "VOL Softening Filter Alpha", FMT_Q1_31},
+    {0x8C, 0x08, 0x68, "DRC1 Energy", FMT_Q1_31},
+    {0x8C, 0x08, 0x6C, "DRC1 Attack", FMT_Q1_31},
+    {0x8C, 0x08, 0x70, "DRC1 Decay", FMT_Q1_31},
+    {0x8C, 0x08, 0x74, "DRC K0_1", FMT_Q9_23},
+    {0x8C, 0x08, 0x78, "DRC K1_1", FMT_Q9_23},
+    {0x8C, 0x08, 0x7C, "DRC K2_1", FMT_Q9_23},
+    {0x8C, 0x09, 0x08, "DRC T1_1", FMT_Q9_23},
+    {0x8C, 0x09, 0x0C, "DRC T2_1", FMT_Q9_23},
+    {0x8C, 0x09, 0x10, "DRC off1_1", FMT_Q9_23},
+    {0x8C, 0x09, 0x14, "DRC off2_1", FMT_Q9_23},
+    {0x8C, 0x09, 0x18, "DRC2 Energy", FMT_Q1_31},
+    {0x8C, 0x09, 0x1C, "DRC2 Attack", FMT_Q1_31},
+    {0x8C, 0x09, 0x20, "DRC2 Decay", FMT_Q1_31},
+    {0x8C, 0x09, 0x24, "DRC k0_2", FMT_Q9_23},
+    {0x8C, 0x09, 0x28, "DRC k1_2", FMT_Q9_23},
+    {0x8C, 0x09, 0x2C, "DRC k2_2", FMT_Q9_23},
+    {0x8C, 0x09, 0x30, "DRC t1_2", FMT_Q9_23},
+    {0x8C, 0x09, 0x34, "DRC t2_2", FMT_Q9_23},
+    {0x8C, 0x09, 0x38, "DRC off1_2", FMT_Q9_23},
+    {0x8C, 0x09, 0x3C, "DRC off2_2", FMT_Q9_23},
+    {0x8C, 0x09, 0x68, "DRC 1 Mixer Gain", FMT_Q9_23},
+    {0x8C, 0x09, 0x6C, "DRC 2 Mixer Gain", FMT_Q9_23},
+    {0x8C, 0x09, 0x74, "MIXER Left to Left", FMT_Q9_23},
+    {0x8C, 0x09, 0x78, "MIXER Right to Left", FMT_Q9_23},
+    {0x8C, 0x09, 0x7C, "MIXER Left to Right", FMT_Q9_23},
+    {0x8C, 0x0A, 0x08, "MIXER Right to Right", FMT_Q9_23},
+    {0x8C, 0x0A, 0x0C, "XBAR Digital Left from Left", FMT_Q9_23},
+    {0x8C, 0x0A, 0x10, "XBAR Digital Left from Right", FMT_Q9_23},
+    {0x8C, 0x0A, 0x1C, "XBAR Digital Right from Left", FMT_Q9_23},
+    {0x8C, 0x0A, 0x20, "XBAR Digital Right from Right", FMT_Q9_23},
+    {0x8C, 0x0A, 0x24, "XBAR Analog Left from Left", FMT_Q9_23},
+    {0x8C, 0x0A, 0x28, "XBAR Analog Left from Right", FMT_Q9_23},
+    {0x8C, 0x0A, 0x30, "XBAR Analog Right from Left", FMT_Q9_23},
+    {0x8C, 0x0A, 0x34, "XBAR Analog Right from Right", FMT_Q9_23},
+    {0x8C, 0x0A, 0x3C, "CH-LR THD Boost", FMT_Q9_23},
+    {0x8C, 0x0A, 0x40, "CH-L Fine Volume", FMT_Q2_30},
+    {0x8C, 0x0A, 0x44, "CH-R Fine Volume", FMT_Q2_30},
+    {0x8C, 0x0A, 0x50, "CLASSH Bypass ClassH", FMT_INT},
+    {0x8C, 0x0A, 0x5C, "CLASSH Delay Left", FMT_INT},
+    {0x8C, 0x0A, 0x60, "CLASSH Delay Right", FMT_INT},
+    {0x8C, 0x0A, 0x68, "CLASSH Max Detect Window", FMT_INT},
+    {0x8C, 0x0A, 0x6C, "CLASSH Peak Hold", FMT_INT},
+    {0x8C, 0x0A, 0x70, "CLASSH Peak Detect Offset", FMT_Q1_31},
+    {0x8C, 0x0A, 0x74, "CLASSH Peak Decay", FMT_Q1_31},
+    {0x8C, 0x0A, 0x78, "CLASSH Peak Smooth", FMT_Q1_31},
+    {0x8C, 0x0A, 0x7C, "CLASSH State Threshold", FMT_Q5_27},
+    {0x8C, 0x0C, 0x08, "AGL Softening Filter Alpha", FMT_Q1_31},
+    {0x8C, 0x0C, 0x0C, "AGL Attack Rate", FMT_Q1_31},
+    {0x8C, 0x0C, 0x10, "AGL Enable", FMT_Q1_31},
+    {0x8C, 0x0C, 0x18, "AGL Softening Filter Omega", FMT_Q1_31},
+    {0x8C, 0x0C, 0x1C, "AGL Release Rate", FMT_Q1_31},
+    {0x8C, 0x0C, 0x24, "AGL Attack Threshold", FMT_Q1_31},
+    {0xAA, 0x01, 0x30, "CH_L BQ1 B0", FMT_Q5_27},
+    {0xAA, 0x01, 0x34, "CH_L BQ1 B1", FMT_Q5_27},
+    {0xAA, 0x01, 0x38, "CH_L BQ1 B2", FMT_Q5_27},
+    {0xAA, 0x01, 0x3C, "CH_L BQ1 A1", FMT_Q5_27},
+    {0xAA, 0x01, 0x40, "CH_L BQ1 A2", FMT_Q5_27},
+    {0xAA, 0x01, 0x44, "CH_L BQ2 B0", FMT_Q5_27},
+    {0xAA, 0x01, 0x48, "CH_L BQ2 B1", FMT_Q5_27},
+    {0xAA, 0x01, 0x4C, "CH_L BQ2 B2", FMT_Q5_27},
+    {0xAA, 0x01, 0x50, "CH_L BQ2 A1", FMT_Q5_27},
+    {0xAA, 0x01, 0x54, "CH_L BQ2 A2", FMT_Q5_27},
+    {0xAA, 0x01, 0x58, "CH_L BQ3 B0", FMT_Q5_27},
+    {0xAA, 0x01, 0x5C, "CH_L BQ3 B1", FMT_Q5_27},
+    {0xAA, 0x01, 0x60, "CH_L BQ3 B2", FMT_Q5_27},
+    {0xAA, 0x01, 0x64, "CH_L BQ3 A1", FMT_Q5_27},
+    {0xAA, 0x01, 0x68, "CH_L BQ3 A2", FMT_Q5_27},
+    {0xAA, 0x01, 0x6C, "CH_L BQ4 B0", FMT_Q5_27},
+    {0xAA, 0x01, 0x70, "CH_L BQ4 B1", FMT_Q5_27},
+    {0xAA, 0x01, 0x74, "CH_L BQ4 B2", FMT_Q5_27},
+    {0xAA, 0x01, 0x78, "CH_L BQ4 A1", FMT_Q5_27},
+    {0xAA, 0x01, 0x7C, "CH_L BQ4 A2", FMT_Q5_27},
+    {0xAA, 0x02, 0x08, "CH_L BQ5 B0", FMT_Q5_27},
+    {0xAA, 0x02, 0x0C, "CH_L BQ5 B1", FMT_Q5_27},
+    {0xAA, 0x02, 0x10, "CH_L BQ5 B2", FMT_Q5_27},
+    {0xAA, 0x02, 0x14, "CH_L BQ5 A1", FMT_Q5_27},
+    {0xAA, 0x02, 0x18, "CH_L BQ5 A2", FMT_Q5_27},
+    {0xAA, 0x02, 0x1C, "CH_L BQ6 B0", FMT_Q5_27},
+    {0xAA, 0x02, 0x20, "CH_L BQ6 B1", FMT_Q5_27},
+    {0xAA, 0x02, 0x24, "CH_L BQ6 B2", FMT_Q5_27},
+    {0xAA, 0x02, 0x28, "CH_L BQ6 A1", FMT_Q5_27},
+    {0xAA, 0x02, 0x2C, "CH_L BQ6 A2", FMT_Q5_27},
+    {0xAA, 0x02, 0x30, "CH_L BQ7 B0", FMT_Q5_27},
+    {0xAA, 0x02, 0x34, "CH_L BQ7 B1", FMT_Q5_27},
+    {0xAA, 0x02, 0x38, "CH_L BQ7 B2", FMT_Q5_27},
+    {0xAA, 0x02, 0x3C, "CH_L BQ7 A1", FMT_Q5_27},
+    {0xAA, 0x02, 0x40, "CH_L BQ7 A2", FMT_Q5_27},
+    {0xAA, 0x02, 0x44, "CH_L BQ8 B0", FMT_Q5_27},
+    {0xAA, 0x02, 0x48, "CH_L BQ8 B1", FMT_Q5_27},
+    {0xAA, 0x02, 0x4C, "CH_L BQ8 B2", FMT_Q5_27},
+    {0xAA, 0x02, 0x50, "CH_L BQ8 A1", FMT_Q5_27},
+    {0xAA, 0x02, 0x54, "CH_L BQ8 A2", FMT_Q5_27},
+    {0xAA, 0x02, 0x58, "CH_L BQ9 B0", FMT_Q5_27},
+    {0xAA, 0x02, 0x5C, "CH_L BQ9 B1", FMT_Q5_27},
+    {0xAA, 0x02, 0x60, "CH_L BQ9 B2", FMT_Q5_27},
+    {0xAA, 0x02, 0x64, "CH_L BQ9 A1", FMT_Q5_27},
+    {0xAA, 0x02, 0x68, "CH_L BQ9 A2", FMT_Q5_27},
+    {0xAA, 0x02, 0x6C, "CH_L BQ10 B0", FMT_Q5_27},
+    {0xAA, 0x02, 0x70, "CH_L BQ10 B1", FMT_Q5_27},
+    {0xAA, 0x02, 0x74, "CH_L BQ10 B2", FMT_Q5_27},
+    {0xAA, 0x02, 0x78, "CH_L BQ10 A1", FMT_Q5_27},
+    {0xAA, 0x02, 0x7C, "CH_L BQ10 A2", FMT_Q5_27},
+    {0xAA, 0x03, 0x08, "CH_L BQ11 B0", FMT_Q5_27},
+    {0xAA, 0x03, 0x0C, "CH_L BQ11 B1", FMT_Q5_27},
+    {0xAA, 0x03, 0x10, "CH_L BQ11 B2", FMT_Q5_27},
+    {0xAA, 0x03, 0x14, "CH_L BQ11 A1", FMT_Q5_27},
+    {0xAA, 0x03, 0x18, "CH_L BQ11 A2", FMT_Q5_27},
+    {0xAA, 0x03, 0x1C, "CH_L BQ12 B0", FMT_Q5_27},
+    {0xAA, 0x03, 0x20, "CH_L BQ12 B1", FMT_Q5_27},
+    {0xAA, 0x03, 0x24, "CH_L BQ12 B2", FMT_Q5_27},
+    {0xAA, 0x03, 0x28, "CH_L BQ12 A1", FMT_Q5_27},
+    {0xAA, 0x03, 0x2C, "CH_L BQ12 A2", FMT_Q5_27},
+    {0xAA, 0x03, 0x30, "CH_R BQ1 B0", FMT_Q5_27},
+    {0xAA, 0x03, 0x34, "CH_R BQ1 B1", FMT_Q5_27},
+    {0xAA, 0x03, 0x38, "CH_R BQ1 B2", FMT_Q5_27},
+    {0xAA, 0x03, 0x3C, "CH_R BQ1 A1", FMT_Q5_27},
+    {0xAA, 0x03, 0x40, "CH_R BQ1 A2", FMT_Q5_27},
+    {0xAA, 0x03, 0x44, "CH_R BQ2 B0", FMT_Q5_27},
+    {0xAA, 0x03, 0x48, "CH_R BQ2 B1", FMT_Q5_27},
+    {0xAA, 0x03, 0x4C, "CH_R BQ2 B2", FMT_Q5_27},
+    {0xAA, 0x03, 0x50, "CH_R BQ2 A1", FMT_Q5_27},
+    {0xAA, 0x03, 0x54, "CH_R BQ2 A2", FMT_Q5_27},
+    {0xAA, 0x03, 0x58, "CH_R BQ3 B0", FMT_Q5_27},
+    {0xAA, 0x03, 0x5C, "CH_R BQ3 B1", FMT_Q5_27},
+    {0xAA, 0x03, 0x60, "CH_R BQ3 B2", FMT_Q5_27},
+    {0xAA, 0x03, 0x64, "CH_R BQ3 A1", FMT_Q5_27},
+    {0xAA, 0x03, 0x68, "CH_R BQ3 A2", FMT_Q5_27},
+    {0xAA, 0x03, 0x6C, "CH_R BQ4 B0", FMT_Q5_27},
+    {0xAA, 0x03, 0x70, "CH_R BQ4 B1", FMT_Q5_27},
+    {0xAA, 0x03, 0x74, "CH_R BQ4 B2", FMT_Q5_27},
+    {0xAA, 0x03, 0x78, "CH_R BQ4 A1", FMT_Q5_27},
+    {0xAA, 0x03, 0x7C, "CH_R BQ4 A2", FMT_Q5_27},
+    {0xAA, 0x04, 0x08, "CH_R BQ5 B0", FMT_Q5_27},
+    {0xAA, 0x04, 0x0C, "CH_R BQ5 B1", FMT_Q5_27},
+    {0xAA, 0x04, 0x10, "CH_R BQ5 B2", FMT_Q5_27},
+    {0xAA, 0x04, 0x14, "CH_R BQ5 A1", FMT_Q5_27},
+    {0xAA, 0x04, 0x18, "CH_R BQ5 A2", FMT_Q5_27},
+    {0xAA, 0x04, 0x1C, "CH_R BQ6 B0", FMT_Q5_27},
+    {0xAA, 0x04, 0x20, "CH_R BQ6 B1", FMT_Q5_27},
+    {0xAA, 0x04, 0x24, "CH_R BQ6 B2", FMT_Q5_27},
+    {0xAA, 0x04, 0x28, "CH_R BQ6 A1", FMT_Q5_27},
+    {0xAA, 0x04, 0x2C, "CH_R BQ6 A2", FMT_Q5_27},
+    {0xAA, 0x04, 0x30, "CH_R BQ7 B0", FMT_Q5_27},
+    {0xAA, 0x04, 0x34, "CH_R BQ7 B1", FMT_Q5_27},
+    {0xAA, 0x04, 0x38, "CH_R BQ7 B2", FMT_Q5_27},
+    {0xAA, 0x04, 0x3C, "CH_R BQ7 A1", FMT_Q5_27},
+    {0xAA, 0x04, 0x40, "CH_R BQ7 A2", FMT_Q5_27},
+    {0xAA, 0x04, 0x44, "CH_R BQ8 B0", FMT_Q5_27},
+    {0xAA, 0x04, 0x48, "CH_R BQ8 B1", FMT_Q5_27},
+    {0xAA, 0x04, 0x4C, "CH_R BQ8 B2", FMT_Q5_27},
+    {0xAA, 0x04, 0x50, "CH_R BQ8 A1", FMT_Q5_27},
+    {0xAA, 0x04, 0x54, "CH_R BQ8 A2", FMT_Q5_27},
+    {0xAA, 0x04, 0x58, "CH_R BQ9 B0", FMT_Q5_27},
+    {0xAA, 0x04, 0x5C, "CH_R BQ9 B1", FMT_Q5_27},
+    {0xAA, 0x04, 0x60, "CH_R BQ9 B2", FMT_Q5_27},
+    {0xAA, 0x04, 0x64, "CH_R BQ9 A1", FMT_Q5_27},
+    {0xAA, 0x04, 0x68, "CH_R BQ9 A2", FMT_Q5_27},
+    {0xAA, 0x04, 0x6C, "CH_R BQ10 B0", FMT_Q5_27},
+    {0xAA, 0x04, 0x70, "CH_R BQ10 B1", FMT_Q5_27},
+    {0xAA, 0x04, 0x74, "CH_R BQ10 B2", FMT_Q5_27},
+    {0xAA, 0x04, 0x78, "CH_R BQ10 A1", FMT_Q5_27},
+    {0xAA, 0x04, 0x7C, "CH_R BQ10 A2", FMT_Q5_27},
+    {0xAA, 0x05, 0x08, "CH_R BQ11 B0", FMT_Q5_27},
+    {0xAA, 0x05, 0x0C, "CH_R BQ11 B1", FMT_Q5_27},
+    {0xAA, 0x05, 0x10, "CH_R BQ11 B2", FMT_Q5_27},
+    {0xAA, 0x05, 0x14, "CH_R BQ11 A1", FMT_Q5_27},
+    {0xAA, 0x05, 0x18, "CH_R BQ11 A2", FMT_Q5_27},
+    {0xAA, 0x05, 0x1C, "CH_R BQ12 B0", FMT_Q5_27},
+    {0xAA, 0x05, 0x20, "CH_R BQ12 B1", FMT_Q5_27},
+    {0xAA, 0x05, 0x24, "CH_R BQ12 B2", FMT_Q5_27},
+    {0xAA, 0x05, 0x28, "CH_R BQ12 A1", FMT_Q5_27},
+    {0xAA, 0x05, 0x2C, "CH_R BQ12 A2", FMT_Q5_27},
+    {0xAA, 0x07, 0x40, "DRC_LOW_BQ1 B0", FMT_Q5_27},
+    {0xAA, 0x07, 0x44, "DRC_LOW_BQ1 B1", FMT_Q5_27},
+    {0xAA, 0x07, 0x48, "DRC_LOW_BQ1 B2", FMT_Q5_27},
+    {0xAA, 0x07, 0x4C, "DRC_LOW_BQ1 A1", FMT_Q5_27},
+    {0xAA, 0x07, 0x50, "DRC_LOW_BQ1 A2", FMT_Q5_27},
+    {0xAA, 0x07, 0x54, "DRC_LOW_BQ2 B0", FMT_Q5_27},
+    {0xAA, 0x07, 0x58, "DRC_LOW_BQ2 B1", FMT_Q5_27},
+    {0xAA, 0x07, 0x5C, "DRC_LOW_BQ2 B2", FMT_Q5_27},
+    {0xAA, 0x07, 0x60, "DRC_LOW_BQ2 A1", FMT_Q5_27},
+    {0xAA, 0x07, 0x64, "DRC_LOW_BQ2 A2", FMT_Q5_27},
+    {0xAA, 0x07, 0x68, "DRC_HIGH_BQ1 B0", FMT_Q5_27},
+    {0xAA, 0x07, 0x6C, "DRC_HIGH_BQ1 B1", FMT_Q5_27},
+    {0xAA, 0x07, 0x70, "DRC_HIGH_BQ1 B2", FMT_Q5_27},
+    {0xAA, 0x07, 0x74, "DRC_HIGH_BQ1 A1", FMT_Q5_27},
+    {0xAA, 0x07, 0x78, "DRC_HIGH_BQ1 A2", FMT_Q5_27},
+    {0xAA, 0x07, 0x7C, "DRC_HIGH_BQ2 B0", FMT_Q5_27},
+    {0xAA, 0x08, 0x08, "DRC_HIGH_BQ2 B1", FMT_Q5_27},
+    {0xAA, 0x08, 0x0C, "DRC_HIGH_BQ2 B2", FMT_Q5_27},
+    {0xAA, 0x08, 0x10, "DRC_HIGH_BQ2 A1", FMT_Q5_27},
+    {0xAA, 0x08, 0x14, "DRC_HIGH_BQ2 A2", FMT_Q5_27},
+};
+
+static void trace_book_page(Esp32Tas5828m *s, const char *what, uint8_t value)
+{
+    /* Only selects that change the current book/page are printed. */
+    fprintf(stderr, "tas5828m@0x%02x: %s 0x%02x selected\n",
+            s->address, what, value);
+}
+
+/* Book 0x00 page 0x00: name and decoded bit fields. */
+static void trace_ctrl(Esp32Tas5828m *s, uint8_t reg, uint8_t value)
+{
+    const char *name = NULL;
+    GString *text = g_string_new("");
+
+    for (size_t i = 0; i < ARRAY_SIZE(ctrl_names); i++) {
+        if (ctrl_names[i].reg == reg) {
+            name = ctrl_names[i].name;
+        }
+    }
+    if (!name) {
+        fprintf(stderr, "tas5828m@0x%02x: reg 0x%02x = 0x%02x (%s)\n",
+                s->address, reg, value,
+                ctrl_is_rsv(reg) ? "reserved, ignored" : "undocumented");
+        g_string_free(text, true);
+        return;
+    }
+
+    for (size_t i = 0; i < ARRAY_SIZE(ctrl_fields); i++) {
+        const CtrlField *f = &ctrl_fields[i];
+        unsigned v = (value >> f->lsb) & ((1u << f->width) - 1);
+
+        if (f->reg != reg) {
+            continue;
+        }
+        g_string_append_printf(text, "%s%s=", text->len ? " " : "", f->name);
+        if (f->values && v < f->nvalues && f->values[v]) {
+            g_string_append(text, f->values[v]);
+        } else {
+            g_string_append_printf(text, "%u", v);
+        }
+    }
+    /* Registers that hold a number with a unit. */
+    if (reg == 0x05) {
+        g_string_append_printf(text, "%.2f V", value * 30.0 / 255.0);
+    } else if (reg == 0x4C) {
+        if (value == 0xFF) {
+            g_string_append(text, "MUTE");
+        } else {
+            g_string_append_printf(text, "%+.1f dB", 24.0 - value * 0.5);
+        }
+    } else if (reg == 0x54) {
+        g_string_append_printf(text, " -> %.1f dB",
+                               0.0 - 0.5 * (value & 0x1F));
+    }
+    if (ctrl_is_ro(reg)) {
+        g_string_append(text, text->len ? ", read-only, ignored" :
+                        "read-only, ignored");
+    }
+    fprintf(stderr, "tas5828m@0x%02x: %s = 0x%02x%s%s%s\n", s->address, name,
+            value, text->len ? " (" : "", text->str, text->len ? ")" : "");
+    g_string_free(text, true);
+}
+
+/* DSP RAM: called for each written byte; 'byte' points at it in the RAM. */
+static void trace_dsp(Esp32Tas5828m *s, uint8_t reg, const uint8_t *byte)
+{
+    const DspCoef *c = NULL;
+    int32_t raw;
+
+    s->trace_partial = (reg & 3) != 3;
+    if (s->trace_partial) {
+        return;
+    }
+    raw = be32(byte - 3);
+    reg -= 3;
+    for (size_t i = 0; i < ARRAY_SIZE(dsp_coefs); i++) {
+        if (dsp_coefs[i].book == s->cur_book &&
+            dsp_coefs[i].page == s->cur_page && dsp_coefs[i].reg == reg) {
+            c = &dsp_coefs[i];
+            break;
+        }
+    }
+    if (!c) {
+        fprintf(stderr, "tas5828m@0x%02x: %02x/%02x/%02x = 0x%08x\n",
+                s->address, s->cur_book, s->cur_page, reg, (uint32_t)raw);
+    } else if (c->format == FMT_INT) {
+        fprintf(stderr, "tas5828m@0x%02x: %s = %d (%s) [%02x/%02x/%02x]\n",
+                s->address, c->name, raw, fmt_name[c->format],
+                s->cur_book, s->cur_page, reg);
+    } else {
+        fprintf(stderr, "tas5828m@0x%02x: %s = %f (%s) [%02x/%02x/%02x "
+                "0x%08x]\n", s->address, c->name,
+                ldexp(raw, -fmt_frac_bits[c->format]), fmt_name[c->format],
+                s->cur_book, s->cur_page, reg, (uint32_t)raw);
+    }
+}
+
+/* At I2C STOP or repeated START: report a DSP word that was cut short. */
+static void trace_end(Esp32Tas5828m *s)
+{
+    if (s->trace_partial) {
+        fprintf(stderr, "tas5828m@0x%02x: %02x/%02x/%02x incomplete word "
+                "(write ended inside a 4-byte word)\n", s->address,
+                s->cur_book, s->cur_page, (uint8_t)(s->pointer - 1) & ~3);
+        s->trace_partial = false;
+    }
+}
+
 static void reg_write(Esp32Tas5828m *s, uint8_t reg, uint8_t value)
 {
     /*
@@ -1162,15 +1749,22 @@ static void reg_write(Esp32Tas5828m *s, uint8_t reg, uint8_t value)
     bool pointed = s->first_data;
     s->first_data = false;
     if (pointed && reg == R_SET_PAGE) {
+        if (value != s->cur_page) {
+            trace_book_page(s, "page", value);
+        }
         s->cur_page = value;
         return;
     }
     if (pointed && reg == R_SET_BOOK && s->cur_page == 0) {
+        if (value != s->cur_book) {
+            trace_book_page(s, "book", value);
+        }
         s->cur_book = value;
         s->cur_page = 0x00;
         return;
     }
     if (s->cur_book == BOOK_CTRL && s->cur_page == 0x00) {
+        trace_ctrl(s, reg, value);
         if (ctrl_is_rsv(reg)) {
             warn_report("esp32-tas5828m I2C 0x%02x: write to unknown "
                         "register %02x/%02x/%02x = 0x%02x (reserved)",
@@ -1243,6 +1837,7 @@ static void reg_write(Esp32Tas5828m *s, uint8_t reg, uint8_t value)
     }
     *p = value;
     s->dsp_dirty = true;
+    trace_dsp(s, reg, p);
 }
 
 static uint8_t reg_read(Esp32Tas5828m *s, uint8_t reg)
@@ -1479,6 +2074,7 @@ static void i2c_event(void *opaque, int n, int value)
     } else if (level != previous && s->level[PIN_SCL] == ESP32_PAD_HIGH) {
         /* Repeated START also closes the preceding write segment. */
         bq_write_end(s);
+        trace_end(s);
         s->phase = level ? I2C_IDLE : I2C_ADDRESS;
         s->bits = s->shift = 0;
         s->first_data = false;
@@ -1498,6 +2094,7 @@ static void tas_reset(DeviceState *dev)
     s->bits = s->shift = s->pointer = s->next = 0;
     s->ack = s->expect_pointer = s->first_data = false;
     s->bq_write_active = false;
+    s->trace_partial = false;
     s->bq_write_count = 0;
     g_free(s->coefficient_safety);
     s->coefficient_safety = g_strdup("not-checked");
